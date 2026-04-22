@@ -2,7 +2,7 @@ package crf.demo
 
 import crf.factor.*
 import crf.inference.LoopyBP
-import crf.model.FactorGraphModel
+import crf.model.*
 import crf.tensor.*
 import crf.train.*
 import crf.variable.*
@@ -12,6 +12,7 @@ import scala.util.Random
 object DemoMixedSemiSupervisedBP {
 
   private final case class SyntheticExample(tokens: Seq[Int], labels: Seq[Int])
+  private final case class Outputs(labels: Seq[DiscreteVar], embeddings: Seq[LookupVar])
 
   def main(args: Array[String]): Unit = {
     val random = new Random(29L)
@@ -22,38 +23,22 @@ object DemoMixedSemiSupervisedBP {
     val trainSize = 24
     val testSize = 8
 
-    val tokenEmbeddings = Parameters.randn(Seq(vocabSize, embeddingDim), scale = 0.25)
-    val unary1 = Parameters.randn(Seq(embeddingDim, numLabels), scale = 0.15)
-    val unary2 = Parameters.randn(Seq(embeddingDim, numLabels), scale = 0.15)
-    val unary3 = Parameters.randn(Seq(embeddingDim, numLabels), scale = 0.15)
-    val pair12 = Parameters.randn(Seq(numLabels, numLabels), scale = 0.1)
-    val pair23 = Parameters.randn(Seq(numLabels, numLabels), scale = 0.1)
-    val triadic = Parameters.randn(Seq(numLabels, numLabels, numLabels), scale = 0.08)
-
-    val sharedModel = new FactorGraphModel
-    Seq(tokenEmbeddings, unary1, unary2, unary3, pair12, pair23, triadic).foreach(sharedModel.addParameter)
+    val template = modelTemplate(
+      vocabSize = vocabSize,
+      embeddingDim = embeddingDim,
+      numLabels = numLabels
+    )
+    val sharedModel = template.sharedModel
 
     val trainData = Vector.fill(trainSize)(sampleExample(random, numLabels))
     val testData = Vector.fill(testSize)(sampleExample(random, numLabels))
 
     val semiSupervised = trainData.zipWithIndex.map { case (example, idx) =>
-      val (model, labels) = buildModel(
-        example,
-        idx.toLong,
-        tokenEmbeddings,
-        unary1,
-        unary2,
-        unary3,
-        pair12,
-        pair23,
-        triadic,
-        embeddingDim,
-        numLabels
-      )
+      val instance = template.instantiateWithId(example, idx.toLong)
       SemiSupervisedBPExample(
-        model = model,
-        labeledTargets = Map(labels(0) -> example.labels(0), labels(1) -> example.labels(1)),
-        unlabeledVariables = Seq(labels(2))
+        model = instance.model,
+        discreteTargets = Map(instance.outputs.labels(0) -> example.labels(0), instance.outputs.labels(1) -> example.labels(1)),
+        unlabeledDiscreteVariables = Seq(instance.outputs.labels(2))
       )
     }
 
@@ -68,21 +53,9 @@ object DemoMixedSemiSupervisedBP {
 
     val inference = new LoopyBP(maxIterations = 12)
     val accuracy = testData.zipWithIndex.map { case (example, idx) =>
-      val (model, labels) = buildModel(
-        example,
-        10000L + idx,
-        tokenEmbeddings,
-        unary1,
-        unary2,
-        unary3,
-        pair12,
-        pair23,
-        triadic,
-        embeddingDim,
-        numLabels
-      )
-      val beliefs = inference.run(model).marginals
-      val predicted = labels.map(v => Backend.itemLong(Backend.argmax(beliefs(v), axis = 0)).toInt)
+      val instance = template.instantiateWithId(example, 10000L + idx)
+      val beliefs = inference.run(instance.model).marginals
+      val predicted = instance.outputs.labels.map(v => Backend.itemLong(Backend.argmax(beliefs(v), axis = 0)).toInt)
       predicted.zip(example.labels).count { case (p, g) => p == g } / example.labels.size.toDouble
     }.sum / testData.size
 
@@ -104,42 +77,40 @@ object DemoMixedSemiSupervisedBP {
     SyntheticExample(Seq(token1, token2, token3), Seq(y1, y2, y3))
   }
 
-  private def buildModel(
-                          example: SyntheticExample,
-                          exampleId: Long,
-                          tokenEmbeddings: ParameterTensor,
-                          unary1: ParameterTensor,
-                          unary2: ParameterTensor,
-                          unary3: ParameterTensor,
-                          pair12: ParameterTensor,
-                          pair23: ParameterTensor,
-                          triadic: ParameterTensor,
-                          embeddingDim: Int,
-                          numLabels: Int
-                        ): (FactorGraphModel, Seq[DiscreteVar]) = {
-    val model = new FactorGraphModel
+  private def modelTemplate(
+                             vocabSize: Int,
+                             embeddingDim: Int,
+                             numLabels: Int
+                           ): ModelTemplate[SyntheticExample, Outputs] = {
+    val tokenEmbeddings =
+      LookupTensorStateTemplate.randn[Outputs](vocabSize, Seq(embeddingDim), scale = 0.25)
+    val unary1 = Parameters.randn(Seq(embeddingDim, numLabels), scale = 0.15)
+    val unary2 = Parameters.randn(Seq(embeddingDim, numLabels), scale = 0.15)
+    val unary3 = Parameters.randn(Seq(embeddingDim, numLabels), scale = 0.15)
+    val pair12 = Parameters.randn(Seq(numLabels, numLabels), scale = 0.1)
+    val pair23 = Parameters.randn(Seq(numLabels, numLabels), scale = 0.1)
+    val triadic = Parameters.randn(Seq(numLabels, numLabels, numLabels), scale = 0.08)
 
-    val y1 = discreteVar(exampleId * 10 + 1, numLabels)
-    val y2 = discreteVar(exampleId * 10 + 2, numLabels)
-    val y3 = discreteVar(exampleId * 10 + 3, numLabels)
-
-    val tensorDomain = TensorDomain(Seq(embeddingDim))
-    val e1 = LookupVar(exampleId * 10 + 4, example.tokens(0), tokenEmbeddings, tensorDomain)
-    val e2 = LookupVar(exampleId * 10 + 5, example.tokens(1), tokenEmbeddings, tensorDomain)
-    val e3 = LookupVar(exampleId * 10 + 6, example.tokens(2), tokenEmbeddings, tensorDomain)
-
-    Seq(y1, y2, y3, e1, e2, e3).foreach(model.addVariable)
-
-    model.addFactor(new LabelEmbeddingFactor(y1, e1, unary1))
-    model.addFactor(new LabelEmbeddingFactor(y2, e2, unary2))
-    model.addFactor(new LabelEmbeddingFactor(y3, e3, unary3))
-    model.addFactor(new PairwiseBPFactor(y1, y2, pair12.value))
-    model.addFactor(new PairwiseBPFactor(y2, y3, pair23.value))
-    model.addFactor(new DenseTableFactor(Seq(y1, y2, y3), triadic))
-
-    (model, Seq(y1, y2, y3))
+    new ModelTemplate[SyntheticExample, Outputs]()({ builder =>
+      Outputs(
+        labels = builder.discreteSeq(3, numLabels),
+        embeddings = builder.lookupSeq(builder.example.tokens, tokenEmbeddings)
+      )
+    }).withSubtemplates(
+      tokenEmbeddings,
+      new AlignedLabelEmbeddingFactorTemplate(
+        labels = _.labels,
+        embeddings = _.embeddings,
+        projections = Seq(unary1, unary2, unary3)
+      ),
+      new ChainPairwiseBPFactorTemplate(
+        variables = _.labels,
+        tables = Seq(pair12, pair23)
+      ),
+      new SingleDenseTableFactorTemplate(
+        variables = _.labels,
+        table = triadic
+      )
+    )
   }
-
-  private def discreteVar(idValue: Long, size: Int): DiscreteVar =
-    DiscreteIndexVar(idValue, IndexDomain(size))
 }

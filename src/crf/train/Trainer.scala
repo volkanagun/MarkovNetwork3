@@ -1,6 +1,6 @@
 package crf.train
 
-import crf.inference.{LoopyBP, MeanField}
+import crf.inference.{InferenceEngine, LoopyBP, MeanField}
 import crf.factor.*
 import crf.model.*
 import crf.tensor.*
@@ -8,38 +8,119 @@ import crf.variable.*
 
 import scala.util.Random
 
+trait LBFGSExample {
+  def model: FactorGraphModel
+  def loss(inferenceFactory: () => InferenceEngine): Tensor
+}
+
+private object ExampleLosses {
+  def discreteMarginalLoss(
+                            beliefs: Map[Variable, Tensor],
+                            discreteTargets: Map[DiscreteVar, Int]
+                          ): Tensor = {
+    val losses = discreteTargets.toSeq.map { case (variable, goldIndex) =>
+      val selected = Backend.sumAll(Backend.mul(beliefs(variable), Backend.oneHot(goldIndex, variable.domainSize)))
+      Backend.sub(Backend.scalar(1.0), selected)
+    }
+    losses.reduce(Backend.add)
+  }
+}
+
 final case class SupervisedMeanFieldExample(
                                              model: FactorGraphModel,
-                                             targets: Map[DiscreteVar, Int]
-                                           )
+                                             discreteTargets: Map[DiscreteVar, Int]
+                                           ) extends LBFGSExample {
+  override def loss(inferenceFactory: () => InferenceEngine): Tensor =
+    ExampleLosses.discreteMarginalLoss(inferenceFactory().run(model).marginals, discreteTargets)
+}
 
 final case class SupervisedBPExample(
                                       model: FactorGraphModel,
-                                      targets: Map[DiscreteVar, Int]
-                                    )
+                                      discreteTargets: Map[DiscreteVar, Int]
+                                    ) extends LBFGSExample {
+  override def loss(inferenceFactory: () => InferenceEngine): Tensor =
+    ExampleLosses.discreteMarginalLoss(inferenceFactory().run(model).marginals, discreteTargets)
+}
+
+final case class SupervisedInferenceExample(
+                                             model: FactorGraphModel,
+                                             discreteTargets: Map[DiscreteVar, Int]
+                                           ) extends LBFGSExample {
+  override def loss(inferenceFactory: () => InferenceEngine): Tensor =
+    ExampleLosses.discreteMarginalLoss(inferenceFactory().run(model).marginals, discreteTargets)
+}
 
 final case class SemiSupervisedBPExample(
                                           model: FactorGraphModel,
-                                          labeledTargets: Map[DiscreteVar, Int],
-                                          unlabeledVariables: Seq[DiscreteVar]
+                                          discreteTargets: Map[DiscreteVar, Int],
+                                          unlabeledDiscreteVariables: Seq[DiscreteVar]
                                         )
 
 final case class SupervisedNeuralExample(
                                           model: FactorGraphModel,
                                           discreteTargets: Map[DiscreteVar, Int] = Map.empty,
                                           tensorTargets: Map[TensorVar, Tensor] = Map.empty
-                                        )
+                                        ) extends LBFGSExample {
+  override def loss(inferenceFactory: () => InferenceEngine): Tensor = {
+    val losses = model.factors.collect { case factor: NeuralFactor => factor }.flatMap { factor =>
+      factor.outputVariable match {
+        case discreteVar: DiscreteVar =>
+          discreteTargets.get(discreteVar).map { goldIndex =>
+            factor.supervisedLoss(Backend.oneHot(goldIndex, discreteVar.domainSize))
+          }
+
+        case tensorVar: TensorVar =>
+          tensorTargets.get(tensorVar).map(target => factor.supervisedLoss(target))
+
+        case _ => None
+      }
+    }
+
+    if (losses.isEmpty) {
+      throw new IllegalArgumentException(
+        "SupervisedNeuralExample did not match any NeuralFactor outputs with provided targets"
+      )
+    }
+
+    Backend.div(losses.reduce(Backend.add), Backend.scalar(losses.size.toDouble))
+  }
+}
 
 final case class TrainingReport(
                                  losses: Seq[Double],
                                  backend: String
                                )
 
+trait TrainingLogger {
+  def log(message: String): Unit
+}
+
+object TrainingLogger {
+  object Console extends TrainingLogger {
+    override def log(message: String): Unit = {
+      scala.Console.out.println(message)
+      scala.Console.out.flush()
+    }
+  }
+
+  object Silent extends TrainingLogger {
+    override def log(message: String): Unit = ()
+  }
+
+  def fromVerbose(verbose: Boolean): TrainingLogger =
+    if (verbose) Console else Silent
+}
+
 trait Trainer {
   def train(model: FactorGraphModel, data: Seq[Any]): Unit
 }
 
 private object TrainerSupport {
+  def formatDurationMillis(durationNanos: Long): String = {
+    val millis = durationNanos / 1000000L
+    f"${millis / 1000.0}%.3fs"
+  }
+
   def parameterSeq(model: FactorGraphModel): Seq[StorchParameterTensor] =
     model.parameters.map {
       case parameter: StorchParameterTensor => parameter
@@ -129,44 +210,72 @@ private object TrainerSupport {
     }.toMap
 }
 
-abstract class BaseLBFGSTrainer[E](
-                                    maxIterations: Int,
-                                    memorySize: Int,
-                                    initialStepSize: Double,
-                                    tolerance: Double
-                                  ) extends Trainer {
+abstract class BaseLBFGSTrainer[E <: LBFGSExample](
+                                                    inferenceFactory: () => InferenceEngine,
+                                                    maxIterations: Int,
+                                                    memorySize: Int,
+                                                    initialStepSize: Double,
+                                                    tolerance: Double,
+                                                    batchSize: Int,
+                                                    batchSeed: Long,
+                                                    logger: TrainingLogger
+                                                  ) extends Trainer {
 
   var lastReport: Option[TrainingReport] = None
+  private val batchRandom = new Random(batchSeed)
+
+  private final case class LineSearchResult(
+                                             stepSize: Double,
+                                             attempts: Int,
+                                             accepted: Boolean
+                                           )
 
   protected def castExamples(data: Seq[Any]): Seq[E]
-  protected def datasetLoss(data: Seq[E]): Tensor
 
   final override def train(model: FactorGraphModel, data: Seq[Any]): Unit =
     trainExamples(model, castExamples(data))
 
   final def trainExamples(model: FactorGraphModel, data: Seq[E]): TrainingReport = {
     require(data.nonEmpty, s"${getClass.getSimpleName} requires at least one training example")
+    require(batchSize > 0, s"${getClass.getSimpleName} requires batchSize > 0, got $batchSize")
 
     val parameters = TrainerSupport.parameterSeq(model)
+    val parameterCount = model.parameters.map(_.value.shape.product.toLong).sum
     val losses = scala.collection.mutable.ArrayBuffer.empty[Double]
     val history = scala.collection.mutable.ArrayBuffer.empty[(Tensor, Tensor, Double)]
+    val trainingStart = System.nanoTime()
+    val effectiveBatchSize = math.min(batchSize, data.size)
 
+    logProgress(
+      phase = "start",
+      details =
+        f"samples=${data.size}%d params=$parameterCount%d backend=${Backend.deviceName} " +
+          f"max_iterations=$maxIterations%d batch_size=$effectiveBatchSize%d status=initial_evaluation"
+    )
+
+    var currentBatch = selectBatch(data, effectiveBatchSize)
     var x = TrainerSupport.flattenParameters(parameters)
-    var (loss, grad) = evaluate(data, parameters, backward = true)
+    var (loss, grad) = evaluate(currentBatch, parameters, backward = true)
     losses += loss
+    logProgress(
+      phase = "init",
+      details =
+        f"samples=${data.size}%d batch_size=${currentBatch.size}%d params=$parameterCount%d backend=${Backend.deviceName} initial_loss=$loss%.6f grad_norm=${TrainerSupport.vectorNorm(grad)}%.6f"
+    )
 
     var iteration = 0
     while (iteration < maxIterations && TrainerSupport.vectorNorm(grad) > tolerance) {
+      val iterationStart = System.nanoTime()
       val candidateDirection = Backend.neg(TrainerSupport.twoLoopRecursion(grad, history.toSeq))
       val direction =
         if (TrainerSupport.dot(grad, candidateDirection) < 0.0) candidateDirection
         else Backend.neg(grad)
 
-      val stepSize = backtrackingLineSearch(data, parameters, x, loss, grad, direction)
-      val xNew = Backend.add(x, Backend.mulScalar(direction, stepSize))
+      val lineSearch = backtrackingLineSearch(currentBatch, parameters, x, loss, grad, direction)
+      val xNew = Backend.add(x, Backend.mulScalar(direction, lineSearch.stepSize))
       TrainerSupport.assignParameters(parameters, xNew)
 
-      val (lossNew, gradNew) = evaluate(data, parameters, backward = true)
+      val (lossNew, gradNew) = evaluate(currentBatch, parameters, backward = true)
       losses += lossNew
 
       val s = Backend.sub(xNew, x)
@@ -182,10 +291,26 @@ abstract class BaseLBFGSTrainer[E](
       loss = lossNew
       grad = gradNew
       iteration += 1
+
+      logProgress(
+        phase = s"iter=$iteration",
+        details =
+          f"samples=${data.size}%d batch_size=${currentBatch.size}%d loss=$loss%.6f grad_norm=${TrainerSupport.vectorNorm(grad)}%.6f " +
+            f"step=${lineSearch.stepSize}%.6f line_search_attempts=${lineSearch.attempts}%d accepted=${lineSearch.accepted} " +
+            s"elapsed=" + TrainerSupport.formatDurationMillis(System.nanoTime() - iterationStart)
+      )
+
+      currentBatch = selectBatch(data, effectiveBatchSize)
     }
 
     val report = TrainingReport(losses.toSeq, Backend.deviceName)
     lastReport = Some(report)
+    logProgress(
+      phase = "done",
+      details =
+        f"samples=${data.size}%d evals=${losses.size}%d final_loss=${losses.last}%.6f " +
+          s"elapsed=" + TrainerSupport.formatDurationMillis(System.nanoTime() - trainingStart)
+    )
     report
   }
 
@@ -211,7 +336,7 @@ abstract class BaseLBFGSTrainer[E](
                                       loss: Double,
                                       grad: Tensor,
                                       direction: Tensor
-                                    ): Double = {
+                                    ): LineSearchResult = {
     val slope = TrainerSupport.dot(grad, direction)
     var step = initialStepSize
     var accepted = false
@@ -230,134 +355,52 @@ abstract class BaseLBFGSTrainer[E](
 
     if (!accepted) {
       TrainerSupport.assignParameters(parameters, x)
-      1e-3
-    } else step
+      LineSearchResult(1e-3, attempts, accepted = false)
+    } else LineSearchResult(step, attempts + 1, accepted = true)
   }
+
+  private def datasetLoss(data: Seq[E]): Tensor = {
+    val exampleLosses = data.map(_.loss(inferenceFactory))
+    Backend.div(exampleLosses.reduce(Backend.add), Backend.scalar(data.size.toDouble))
+  }
+
+  private def selectBatch(data: Seq[E], effectiveBatchSize: Int): Seq[E] =
+    if (effectiveBatchSize >= data.size) data
+    else batchRandom.shuffle(data).take(effectiveBatchSize)
+
+  protected def logProgress(phase: String, details: String): Unit =
+    logger.log(s"[${getClass.getSimpleName}] $phase $details")
 }
 
 final class LBFGSTrainer(
-                          inferenceFactory: () => MeanField = () => new MeanField(maxIterations = 20, damping = 0.4),
+                          inferenceFactory: () => InferenceEngine =
+                            () => new MeanField(maxIterations = 20, damping = 0.4),
                           maxIterations: Int = 50,
                           memorySize: Int = 10,
                           initialStepSize: Double = 1.0,
-                          tolerance: Double = 1e-6
-                        ) extends BaseLBFGSTrainer[SupervisedMeanFieldExample](
+                          tolerance: Double = 1e-6,
+                          batchSize: Int = Int.MaxValue,
+                          batchSeed: Long = 0L,
+                          logger: TrainingLogger = TrainingLogger.Console
+                        ) extends BaseLBFGSTrainer[LBFGSExample](
+  inferenceFactory,
   maxIterations,
   memorySize,
   initialStepSize,
-  tolerance
+  tolerance,
+  batchSize,
+  batchSeed,
+  logger
 ) {
 
-  override protected def castExamples(data: Seq[Any]): Seq[SupervisedMeanFieldExample] =
+  override protected def castExamples(data: Seq[Any]): Seq[LBFGSExample] =
     data.map {
-      case example: SupervisedMeanFieldExample => example
+      case example: LBFGSExample => example
       case other =>
         throw new IllegalArgumentException(
-          s"LBFGSTrainer expects SupervisedMeanFieldExample, got ${other.getClass.getName}"
+          s"LBFGSTrainer expects LBFGSExample, got ${other.getClass.getName}"
         )
     }
-
-  override protected def datasetLoss(data: Seq[SupervisedMeanFieldExample]): Tensor = {
-    val exampleLosses = data.map(exampleLoss)
-    Backend.div(exampleLosses.reduce(Backend.add), Backend.scalar(data.size.toDouble))
-  }
-
-  private def exampleLoss(example: SupervisedMeanFieldExample): Tensor = {
-    val beliefs = inferenceFactory().run(example.model).marginals
-    val losses = example.targets.toSeq.map { case (variable, goldIndex) =>
-      val selected = Backend.sumAll(Backend.mul(beliefs(variable), Backend.oneHot(goldIndex, variable.domainSize)))
-      Backend.sub(Backend.scalar(1.0), selected)
-    }
-    losses.reduce(Backend.add)
-  }
-}
-
-final class LBFGSNeuralTrainer(
-                                maxIterations: Int = 50,
-                                memorySize: Int = 10,
-                                initialStepSize: Double = 1.0,
-                                tolerance: Double = 1e-6
-                              ) extends BaseLBFGSTrainer[SupervisedNeuralExample](
-  maxIterations,
-  memorySize,
-  initialStepSize,
-  tolerance
-) {
-
-  override protected def castExamples(data: Seq[Any]): Seq[SupervisedNeuralExample] =
-    data.map {
-      case example: SupervisedNeuralExample => example
-      case other =>
-        throw new IllegalArgumentException(
-          s"LBFGSNeuralTrainer expects SupervisedNeuralExample, got ${other.getClass.getName}"
-        )
-    }
-
-  override protected def datasetLoss(data: Seq[SupervisedNeuralExample]): Tensor = {
-    val exampleLosses = data.map(exampleLoss)
-    Backend.div(exampleLosses.reduce(Backend.add), Backend.scalar(data.size.toDouble))
-  }
-
-  private def exampleLoss(example: SupervisedNeuralExample): Tensor = {
-    val losses = example.model.factors.collect { case factor: NeuralFactor => factor }.flatMap { factor =>
-      factor.outputVariable match {
-        case discreteVar: DiscreteVar =>
-          example.discreteTargets.get(discreteVar).map { goldIndex =>
-            factor.supervisedLoss(Backend.oneHot(goldIndex, discreteVar.domainSize))
-          }
-
-        case tensorVar: TensorVar =>
-          example.tensorTargets.get(tensorVar).map(target => factor.supervisedLoss(target))
-
-        case _ => None
-      }
-    }
-
-    if (losses.isEmpty) {
-      throw new IllegalArgumentException(
-        "SupervisedNeuralExample did not match any NeuralFactor outputs with provided targets"
-      )
-    }
-
-    Backend.div(losses.reduce(Backend.add), Backend.scalar(losses.size.toDouble))
-  }
-}
-
-final class LBFGSBPTrainer(
-                            inferenceFactory: () => LoopyBP = () => new LoopyBP(maxIterations = 12),
-                            maxIterations: Int = 30,
-                            memorySize: Int = 10,
-                            initialStepSize: Double = 1.0,
-                            tolerance: Double = 1e-6
-                          ) extends BaseLBFGSTrainer[SupervisedBPExample](
-  maxIterations,
-  memorySize,
-  initialStepSize,
-  tolerance
-) {
-
-  override protected def castExamples(data: Seq[Any]): Seq[SupervisedBPExample] =
-    data.map {
-      case example: SupervisedBPExample => example
-      case other =>
-        throw new IllegalArgumentException(
-          s"LBFGSBPTrainer expects SupervisedBPExample, got ${other.getClass.getName}"
-        )
-    }
-
-  override protected def datasetLoss(data: Seq[SupervisedBPExample]): Tensor = {
-    val exampleLosses = data.map(exampleLoss)
-    Backend.div(exampleLosses.reduce(Backend.add), Backend.scalar(data.size.toDouble))
-  }
-
-  private def exampleLoss(example: SupervisedBPExample): Tensor = {
-    val beliefs = inferenceFactory().run(example.model).marginals
-    val losses = example.targets.toSeq.map { case (variable, goldIndex) =>
-      val selected = Backend.sumAll(Backend.mul(beliefs(variable), Backend.oneHot(goldIndex, variable.domainSize)))
-      Backend.sub(Backend.scalar(1.0), selected)
-    }
-    losses.reduce(Backend.add)
-  }
 }
 
 final class SampleRank(
@@ -367,7 +410,8 @@ final class SampleRank(
                         confidenceThreshold: Double = 0.8,
                         unlabeledWeight: Double = 0.3,
                         margin: Double = 1.0,
-                        seed: Long = 0L
+                        seed: Long = 0L,
+                        logger: TrainingLogger = TrainingLogger.Console
                       ) extends Trainer {
 
   var lastReport: Option[TrainingReport] = None
@@ -386,31 +430,66 @@ final class SampleRank(
 
   def trainExamples(model: FactorGraphModel, data: Seq[SemiSupervisedBPExample]): TrainingReport = {
     val parameters = TrainerSupport.parameterSeq(model)
+    val parameterCount = model.parameters.map(_.value.shape.product.toLong).sum
     val losses = scala.collection.mutable.ArrayBuffer.empty[Double]
+    val trainingStart = System.nanoTime()
+    var totalUpdates = 0
 
-    for (_ <- 0 until epochs; example <- data) {
-      val beliefs = inferenceFactory().run(example.model).marginals
-      var current = randomAssignment(example.model)
+    logger.log(
+      s"[${getClass.getSimpleName}] start " +
+        s"samples=${data.size} params=$parameterCount backend=${Backend.deviceName} epochs=$epochs"
+    )
 
-      buildProposals(example, beliefs, current).foreach { proposal =>
-        if (proposal.utility > assignmentUtility(example, beliefs, current)) {
-          parameters.foreach(_.zeroGrad())
-          val currentEnergy = example.model.totalTensorEnergy(TrainerSupport.assignmentState(example.model, current))
-          val proposalEnergy = example.model.totalTensorEnergy(TrainerSupport.assignmentState(example.model, proposal.assignment))
-          val rankingLoss = Backend.clampMin(
-            Backend.addScalar(Backend.sub(currentEnergy, proposalEnergy), margin),
-            0.0
-          )
-          losses += Backend.itemDouble(rankingLoss)
-          Backend.backward(rankingLoss)
-          parameters.foreach(_.update(stepSize))
-          current = proposal.assignment
+    for (epoch <- 0 until epochs) {
+      val epochStart = System.nanoTime()
+      val epochLossStart = losses.size
+      var epochUpdates = 0
+
+      data.foreach { example =>
+        val beliefs = inferenceFactory().run(example.model).marginals
+        var current = randomAssignment(example.model)
+
+        buildProposals(example, beliefs, current).foreach { proposal =>
+          if (proposal.utility > assignmentUtility(example, beliefs, current)) {
+            parameters.foreach(_.zeroGrad())
+            val currentEnergy = example.model.totalTensorEnergy(TrainerSupport.assignmentState(example.model, current))
+            val proposalEnergy = example.model.totalTensorEnergy(TrainerSupport.assignmentState(example.model, proposal.assignment))
+            val rankingLoss = Backend.clampMin(
+              Backend.addScalar(Backend.sub(currentEnergy, proposalEnergy), margin),
+              0.0
+            )
+            losses += Backend.itemDouble(rankingLoss)
+            Backend.backward(rankingLoss)
+            parameters.foreach(_.update(stepSize))
+            current = proposal.assignment
+            epochUpdates += 1
+            totalUpdates += 1
+          }
         }
       }
+
+      val epochLosses = losses.drop(epochLossStart)
+      val epochLoss =
+        if (epochLosses.isEmpty) 0.0
+        else epochLosses.sum / epochLosses.size.toDouble
+
+      logger.log(
+        s"[${getClass.getSimpleName}] epoch=${epoch + 1} " +
+          f"samples=${data.size}%d updates=$epochUpdates%d avg_loss=$epochLoss%.6f " +
+          s"elapsed=" + TrainerSupport.formatDurationMillis(System.nanoTime() - epochStart)
+      )
     }
 
     val report = TrainingReport(losses.toSeq, Backend.deviceName)
     lastReport = Some(report)
+    val finalLoss =
+      if (losses.isEmpty) 0.0
+      else losses.last
+    logger.log(
+      s"[${getClass.getSimpleName}] done " +
+        f"samples=${data.size}%d updates=$totalUpdates%d final_loss=$finalLoss%.6f " +
+        s"elapsed=" + TrainerSupport.formatDurationMillis(System.nanoTime() - trainingStart)
+    )
     report
   }
 
@@ -421,7 +500,7 @@ final class SampleRank(
                               beliefs: Map[Variable, Tensor],
                               current: Map[DiscreteVar, Int]
                             ): Seq[Proposal] = {
-    val labeled = example.labeledTargets.toSeq.flatMap { case (variable, gold) =>
+    val labeled = example.discreteTargets.toSeq.flatMap { case (variable, gold) =>
       if (current(variable) == gold) None
       else {
         val proposal = current.updated(variable, gold)
@@ -429,7 +508,7 @@ final class SampleRank(
       }
     }
 
-    val unlabeled = example.unlabeledVariables.flatMap { variable =>
+    val unlabeled = example.unlabeledDiscreteVariables.flatMap { variable =>
       val belief = beliefs(variable)
       val confidence = Backend.itemDouble(Backend.maxAll(belief))
       val predicted = Backend.itemLong(Backend.argmax(belief, axis = 0)).toInt
@@ -449,9 +528,9 @@ final class SampleRank(
                                  assignment: Map[DiscreteVar, Int]
                                ): Double = {
     val labeledScore =
-      example.labeledTargets.count { case (variable, gold) => assignment(variable) == gold }.toDouble
+      example.discreteTargets.count { case (variable, gold) => assignment(variable) == gold }.toDouble
 
-    val unlabeledScore = example.unlabeledVariables.map { variable =>
+    val unlabeledScore = example.unlabeledDiscreteVariables.map { variable =>
       val belief = beliefs(variable)
       val predicted = Backend.itemLong(Backend.argmax(belief, axis = 0)).toInt
       val confidence = Backend.itemDouble(Backend.maxAll(belief))

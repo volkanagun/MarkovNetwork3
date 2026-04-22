@@ -33,13 +33,24 @@ private object HigherOrderBPFactorSupport {
           s"Unsupported variable type for higher-order BP factor: ${other.getClass.getName}"
         )
     }
+
+  def beliefOrCurrentValue(variable: Variable, beliefs: Map[Variable, Tensor]): Tensor =
+    beliefs.getOrElse(
+      variable,
+      variable match {
+        case tensor: TensorVar => TensorVarValue.currentValue(tensor)
+        case _ =>
+          throw new IllegalArgumentException(s"Missing belief for variable ${variable.id}")
+      }
+    )
 }
 
 final class GeneralPairwiseBPFactor(
                                      val v1: Variable,
                                      val v2: Variable,
                                      val interaction: ParameterTensor
-                                   ) extends LoopyBPFactor {
+                                   ) extends PairwiseContractionLoopyBPMessages[Variable, Variable]
+  with PairwiseMeanFieldMessages[Variable, Variable] {
 
   private val d1 = HigherOrderBPFactorSupport.variableDim(v1)
   private val d2 = HigherOrderBPFactorSupport.variableDim(v2)
@@ -49,54 +60,8 @@ final class GeneralPairwiseBPFactor(
     s"interaction must have shape [$d1, $d2], got ${interaction.value.shape}"
   )
 
-  override def variables: Seq[Variable] = Seq(v1, v2)
-
-  override def tensorEnergy(state: Map[Variable, Tensor]): Tensor = {
-    val x1 = HigherOrderBPFactorSupport.flattenState(
-      v1,
-      state.getOrElse(v1, throw new IllegalArgumentException(s"Missing state for variable ${v1.id}"))
-    )
-    val x2 = HigherOrderBPFactorSupport.flattenState(
-      v2,
-      state.getOrElse(v2, throw new IllegalArgumentException(s"Missing state for variable ${v2.id}"))
-    )
-    Backend.einsum("ab,a,b->", Seq(interaction.value, x1, x2))
-  }
-
-  override def factorToVariableMessage(
-                                        target: Variable,
-                                        incomingVarToFactor: Map[Variable, Tensor]
-                                      ): Tensor = {
-    if (target == v1) {
-      val x2 = HigherOrderBPFactorSupport.flattenState(
-        v2,
-        incomingVarToFactor.getOrElse(
-          v2,
-          throw new IllegalArgumentException(s"Missing incoming message from variable ${v2.id}")
-        )
-      )
-      HigherOrderBPFactorSupport.reshapeForVariable(
-        v1,
-        Backend.einsum("ab,b->a", Seq(interaction.value, x2))
-      )
-    } else if (target == v2) {
-      val x1 = HigherOrderBPFactorSupport.flattenState(
-        v1,
-        incomingVarToFactor.getOrElse(
-          v1,
-          throw new IllegalArgumentException(s"Missing incoming message from variable ${v1.id}")
-        )
-      )
-      HigherOrderBPFactorSupport.reshapeForVariable(
-        v2,
-        Backend.einsum("ab,a->b", Seq(interaction.value, x1))
-      )
-    } else {
-      throw new IllegalArgumentException(
-        s"Target variable ${target.id} is not part of this factor"
-      )
-    }
-  }
+  override protected def pairwiseInteraction(context: Map[Variable, Tensor]): Tensor =
+    interaction.value
 }
 
 final class TriplewiseBPFactor(
@@ -104,7 +69,7 @@ final class TriplewiseBPFactor(
                                 val v2: Variable,
                                 val v3: Variable,
                                 val interaction: ParameterTensor
-                              ) extends LoopyBPFactor {
+                              ) extends LoopyBPFactor with MeanFieldFactor {
 
   private val d1 = HigherOrderBPFactorSupport.variableDim(v1)
   private val d2 = HigherOrderBPFactorSupport.variableDim(v2)
@@ -176,6 +141,45 @@ final class TriplewiseBPFactor(
             x2.getOrElse(throw new IllegalArgumentException(s"Missing incoming message from variable ${v2.id}"))
           )
         )
+      )
+    } else {
+      throw new IllegalArgumentException(
+        s"Target variable ${target.id} is not part of this factor"
+      )
+    }
+  }
+
+  override def meanFieldLocalScore(
+                                    target: Variable,
+                                    beliefs: Map[Variable, Tensor]
+                                  ): Tensor = {
+    val x1 = HigherOrderBPFactorSupport.flattenState(
+      v1,
+      HigherOrderBPFactorSupport.beliefOrCurrentValue(v1, beliefs)
+    )
+    val x2 = HigherOrderBPFactorSupport.flattenState(
+      v2,
+      HigherOrderBPFactorSupport.beliefOrCurrentValue(v2, beliefs)
+    )
+    val x3 = HigherOrderBPFactorSupport.flattenState(
+      v3,
+      HigherOrderBPFactorSupport.beliefOrCurrentValue(v3, beliefs)
+    )
+
+    if (target == v1) {
+      HigherOrderBPFactorSupport.reshapeForVariable(
+        v1,
+        Backend.einsum("abc,b,c->a", Seq(interaction.value, x2, x3))
+      )
+    } else if (target == v2) {
+      HigherOrderBPFactorSupport.reshapeForVariable(
+        v2,
+        Backend.einsum("abc,a,c->b", Seq(interaction.value, x1, x3))
+      )
+    } else if (target == v3) {
+      HigherOrderBPFactorSupport.reshapeForVariable(
+        v3,
+        Backend.einsum("abc,a,b->c", Seq(interaction.value, x1, x2))
       )
     } else {
       throw new IllegalArgumentException(

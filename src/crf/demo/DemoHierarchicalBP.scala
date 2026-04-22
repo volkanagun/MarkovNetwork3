@@ -1,8 +1,7 @@
 package crf.demo
 
-import crf.factor.*
 import crf.inference.LoopyBP
-import crf.model.FactorGraphModel
+import crf.model.*
 import crf.tensor.*
 import crf.variable.*
 
@@ -11,6 +10,11 @@ import scala.util.Random
 object DemoHierarchicalBP {
 
   private final case class SyntheticExample(tokens: Seq[Int], labels: Seq[Int], hidden: Int)
+  private final case class Outputs(
+                                    labels: Seq[DiscreteVar],
+                                    hidden: DiscreteVar,
+                                    embeddings: Seq[LookupVar]
+                                  )
 
   def main(args: Array[String]): Unit = {
     val random = new Random(19L)
@@ -21,34 +25,20 @@ object DemoHierarchicalBP {
     val embeddingDim = 8
     val datasetSize = 20
 
-    val tokenEmbeddings = Parameters.fromTensor(makeTokenEmbeddings(vocabSize, numLabels, embeddingDim))
-    val unary1 = Parameters.fromTensor(makeUnaryProjection(numLabels, embeddingDim, 2.5))
-    val unary2 = Parameters.fromTensor(makeUnaryProjection(numLabels, embeddingDim, 2.5))
-    val unary3 = Parameters.fromTensor(makeUnaryProjection(numLabels, embeddingDim, 2.5))
-    val leftToHidden = Parameters.fromTensor(makeLeftToHidden(numLabels, hiddenStates, embeddingDim))
-    val rightToHidden = Parameters.fromTensor(makeRightToHidden(numLabels, hiddenStates, embeddingDim))
-    val hiddenToThird = Parameters.fromTensor(makeHiddenToThird(numLabels, hiddenStates, embeddingDim))
+    val template = modelTemplate(
+      vocabSize = vocabSize,
+      embeddingDim = embeddingDim,
+      numLabels = numLabels,
+      hiddenStates = hiddenStates
+    )
 
     val data = Vector.fill(datasetSize)(sampleExample(random, numLabels, hiddenStates))
     val inference = new LoopyBP(maxIterations = 12)
 
     val accuracy = data.zipWithIndex.map { case (example, idx) =>
-      val (model, labels) = buildModel(
-        example,
-        idx.toLong,
-        tokenEmbeddings,
-        unary1,
-        unary2,
-        unary3,
-        leftToHidden,
-        rightToHidden,
-        hiddenToThird,
-        embeddingDim,
-        numLabels,
-        hiddenStates
-      )
-      val beliefs = inference.run(model).marginals
-      val predicted = labels.map(v => Backend.itemLong(Backend.argmax(beliefs(v), axis = 0)).toInt)
+      val instance = template.instantiateWithId(example, idx.toLong)
+      val beliefs = inference.run(instance.model).marginals
+      val predicted = instance.outputs.labels.map(v => Backend.itemLong(Backend.argmax(beliefs(v), axis = 0)).toInt)
       predicted.zip(example.labels).count { case (p, g) => p == g } / example.labels.size.toDouble
     }.sum / data.size
 
@@ -73,56 +63,45 @@ object DemoHierarchicalBP {
     SyntheticExample(Seq(token1, token2, token3), Seq(y1, y2, y3), hidden)
   }
 
-  private def buildModel(
-                          example: SyntheticExample,
-                          exampleId: Long,
-                          tokenEmbeddings: ParameterTensor,
-                          unary1: ParameterTensor,
-                          unary2: ParameterTensor,
-                          unary3: ParameterTensor,
-                          leftToHidden: ParameterTensor,
-                          rightToHidden: ParameterTensor,
-                          hiddenToThird: ParameterTensor,
-                          embeddingDim: Int,
-                          numLabels: Int,
-                          hiddenStates: Int
-                        ): (FactorGraphModel, Seq[DiscreteVar]) = {
-    val model = new FactorGraphModel
+  private def modelTemplate(
+                             vocabSize: Int,
+                             embeddingDim: Int,
+                             numLabels: Int,
+                             hiddenStates: Int
+                           ): ModelTemplate[SyntheticExample, Outputs] = {
+    val tokenEmbeddings =
+      new LookupTensorStateTemplate[Outputs](
+        Parameters.fromTensor(makeTokenEmbeddings(vocabSize, numLabels, embeddingDim)),
+        TensorDomain(Seq(embeddingDim))
+      )
+    val unary1 = Parameters.fromTensor(makeUnaryProjection(numLabels, embeddingDim, 2.5))
+    val unary2 = Parameters.fromTensor(makeUnaryProjection(numLabels, embeddingDim, 2.5))
+    val unary3 = Parameters.fromTensor(makeUnaryProjection(numLabels, embeddingDim, 2.5))
+    val leftToHidden = Parameters.fromTensor(makeLeftToHidden(numLabels, hiddenStates, embeddingDim))
+    val rightToHidden = Parameters.fromTensor(makeRightToHidden(numLabels, hiddenStates, embeddingDim))
+    val hiddenToThird = Parameters.fromTensor(makeHiddenToThird(numLabels, hiddenStates, embeddingDim))
 
-    val y1 = discreteVar(exampleId * 10 + 1, numLabels)
-    val y2 = discreteVar(exampleId * 10 + 2, numLabels)
-    val y3 = discreteVar(exampleId * 10 + 3, numLabels)
-    val h12 = discreteVar(exampleId * 10 + 4, hiddenStates)
-
-    val tensorDomain = TensorDomain(Seq(embeddingDim))
-    val e1 = LookupVar(exampleId * 10 + 5, example.tokens(0), tokenEmbeddings, tensorDomain)
-    val e2 = LookupVar(exampleId * 10 + 6, example.tokens(1), tokenEmbeddings, tensorDomain)
-    val e3 = LookupVar(exampleId * 10 + 7, example.tokens(2), tokenEmbeddings, tensorDomain)
-
-    Seq(y1, y2, y3, h12).foreach(model.addVariable)
-
-    model.addFactor(new UnaryBPFactor(y1, labelScores(e1, unary1)))
-    model.addFactor(new UnaryBPFactor(y2, labelScores(e2, unary2)))
-    model.addFactor(new UnaryBPFactor(y3, labelScores(e3, unary3)))
-
-    model.addFactor(new PairwiseBPFactor(y1, h12, labelHiddenScores(e1, leftToHidden)))
-    model.addFactor(new PairwiseBPFactor(y2, h12, labelHiddenScores(e2, rightToHidden)))
-    model.addFactor(new PairwiseBPFactor(h12, y3, hiddenLabelScores(e3, hiddenToThird)))
-
-    (model, Seq(y1, y2, y3))
+    new ModelTemplate[SyntheticExample, Outputs]()({ builder =>
+      Outputs(
+        labels = builder.discreteSeq(3, numLabels),
+        hidden = builder.discrete(hiddenStates),
+        embeddings = builder.lookupSeq(builder.example.tokens, tokenEmbeddings)
+      )
+    }).withSubtemplates(
+      tokenEmbeddings,
+      new AlignedUnaryEmbeddingBPFactorTemplate(
+        variables = _.labels,
+        embeddings = _.embeddings,
+        projections = Seq(unary1, unary2, unary3)
+      ),
+      new AlignedEmbeddingPairwiseBPFactorTemplate(
+        leftVariables = outputs => Seq(outputs.labels(0), outputs.labels(1), outputs.hidden),
+        rightVariables = outputs => Seq(outputs.hidden, outputs.hidden, outputs.labels(2)),
+        embeddings = _.embeddings,
+        projections = Seq(leftToHidden, rightToHidden, hiddenToThird)
+      )
+    )
   }
-
-  private def labelScores(embeddingVar: EmbeddingVar, projection: ParameterTensor): Tensor =
-    Backend.einsum("d,dk->k", Seq(embeddingVar.currentEmbedding, projection.value))
-
-  private def labelHiddenScores(embeddingVar: EmbeddingVar, projection: ParameterTensor): Tensor =
-    Backend.einsum("d,dkh->kh", Seq(embeddingVar.currentEmbedding, projection.value))
-
-  private def hiddenLabelScores(embeddingVar: EmbeddingVar, projection: ParameterTensor): Tensor =
-    Backend.einsum("d,dhk->hk", Seq(embeddingVar.currentEmbedding, projection.value))
-
-  private def discreteVar(idValue: Long, size: Int): DiscreteVar =
-    DiscreteIndexVar(idValue, IndexDomain(size))
 
   private def makeTokenEmbeddings(vocabSize: Int, numLabels: Int, embeddingDim: Int): Tensor = {
     val values =

@@ -27,10 +27,7 @@ final class MeanField(
         q(v) = v.currentEmbedding
 
       case v: TensorVar =>
-        throw new UnsupportedOperationException(
-          s"MeanField default initialization does not support TensorVar ${v.id}. " +
-            s"Define a custom variational family / initializer."
-        )
+        q(v) = TensorVarValue.currentValue(v)
 
       case v =>
         throw new UnsupportedOperationException(

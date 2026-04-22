@@ -47,7 +47,7 @@ object Backend extends TensorOps {
   private val cudaEnabled: Boolean =
     torch.cuda.isAvailable
   private val device: Device =
-    if cudaEnabled then Device.CUDA else Device.CPU
+    /*if cudaEnabled then Device.CUDA else */Device.CPU
   private val torchPackageModule = Class.forName("torch.package$").getField("MODULE$").get(null)
   private val einsumMethod =
     torchPackageModule.getClass.getMethod("einsum", classOf[String], classOf[scala.collection.immutable.Seq[?]])

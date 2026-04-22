@@ -6,7 +6,7 @@ import crf.variable.*
 final class UnaryBPFactor(
                            val variable: DiscreteVar,
                            val scores: Tensor
-                         ) extends LoopyBPFactor {
+                         ) extends LoopyBPFactor with MeanFieldFactor {
 
   require(scores.shape == Seq(variable.domainSize),
     s"UnaryBPFactor scores must have shape [${variable.domainSize}], got ${scores.shape}")
@@ -30,13 +30,23 @@ final class UnaryBPFactor(
     }
     scores
   }
+
+  override def meanFieldLocalScore(
+                                    target: Variable,
+                                    beliefs: Map[Variable, Tensor]
+                                  ): Tensor = {
+    if (target != variable) {
+      throw new IllegalArgumentException(s"UnaryBPFactor target ${target.id} is not ${variable.id}")
+    }
+    scores
+  }
 }
 
 final class UnaryEmbeddingBPFactor(
                                     val variable: DiscreteVar,
                                     val embeddingVar: EmbeddingVar,
                                     val projection: ParameterTensor
-                                  ) extends LoopyBPFactor {
+                                  ) extends LoopyBPFactor with MeanFieldFactor {
 
   require(
     projection.value.shape == Seq(embeddingVar.shape.head, variable.domainSize),
@@ -62,6 +72,17 @@ final class UnaryEmbeddingBPFactor(
     }
     Backend.einsum("d,dk->k", Seq(embeddingVar.currentEmbedding, projection.value))
   }
+
+  override def meanFieldLocalScore(
+                                    target: Variable,
+                                    beliefs: Map[Variable, Tensor]
+                                  ): Tensor = {
+    if (target != variable) {
+      throw new IllegalArgumentException(s"UnaryEmbeddingBPFactor target ${target.id} is not ${variable.id}")
+    }
+    val embedding = beliefs.getOrElse(embeddingVar, embeddingVar.currentEmbedding)
+    Backend.einsum("d,dk->k", Seq(embedding, projection.value))
+  }
 }
 
 final class EmbeddingPairwiseBPFactor(
@@ -69,47 +90,16 @@ final class EmbeddingPairwiseBPFactor(
                                        val v2: DiscreteVar,
                                        val embeddingVar: EmbeddingVar,
                                        val projection: ParameterTensor
-                                     ) extends LoopyBPFactor {
+                                     ) extends DiscretePairwiseLoopyBPMessages
+  with PairwiseMeanFieldMessages[DiscreteVar, DiscreteVar] {
 
   require(
     projection.value.shape == Seq(embeddingVar.shape.head, v1.domainSize, v2.domainSize),
     s"projection must have shape [${embeddingVar.shape.head}, ${v1.domainSize}, ${v2.domainSize}], got ${projection.value.shape}"
   )
 
-  override def variables: Seq[Variable] = Seq(v1, v2)
-
-  override def tensorEnergy(state: Map[Variable, Tensor]): Tensor = {
-    val x1 = state.getOrElse(v1, throw new IllegalArgumentException(s"Missing state for variable ${v1.id}"))
-    val x2 = state.getOrElse(v2, throw new IllegalArgumentException(s"Missing state for variable ${v2.id}"))
-    Backend.einsum("d,dij,i,j->", Seq(embeddingVar.currentEmbedding, projection.value, x1, x2))
-  }
-
-  override def factorToVariableMessage(
-                                        target: Variable,
-                                        incomingVarToFactor: Map[Variable, Tensor]
-                                      ): Tensor = {
-    val table = Backend.einsum("d,dij->ij", Seq(embeddingVar.currentEmbedding, projection.value))
-
-    if (target == v1) {
-      val msgFromV2 = incomingVarToFactor.getOrElse(
-        v2,
-        throw new IllegalArgumentException(s"Missing incoming message from variable ${v2.id}")
-      )
-      val msgExp = Backend.unsqueeze(msgFromV2, axis = 0)
-      val scores = Backend.add(table, msgExp)
-      Backend.logSumExp(scores, axis = 1)
-    } else if (target == v2) {
-      val msgFromV1 = incomingVarToFactor.getOrElse(
-        v1,
-        throw new IllegalArgumentException(s"Missing incoming message from variable ${v1.id}")
-      )
-      val msgExp = Backend.unsqueeze(msgFromV1, axis = 1)
-      val scores = Backend.add(table, msgExp)
-      Backend.logSumExp(scores, axis = 0)
-    } else {
-      throw new IllegalArgumentException(
-        s"Target variable ${target.id} is not part of this factor"
-      )
-    }
+  override protected def pairwiseInteraction(context: Map[Variable, Tensor]): Tensor = {
+    val embedding = context.getOrElse(embeddingVar, embeddingVar.currentEmbedding)
+    Backend.einsum("d,dij->ij", Seq(embedding, projection.value))
   }
 }

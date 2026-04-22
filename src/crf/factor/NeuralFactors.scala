@@ -12,7 +12,6 @@ final class NeuralFactor(
                           val inputVariables: Seq[TensorVar],
                           val outputVariable: Variable,
                           val weight: ParameterTensor,
-                          val bias: ParameterTensor,
                           val outputMode: NeuralOutputMode
                         ) extends NeuralFactorLike with LoopyBPFactor with MeanFieldFactor {
 
@@ -27,10 +26,6 @@ final class NeuralFactor(
   require(
     weight.value.shape == Seq(inputDim, outputDim),
     s"weight must have shape [$inputDim, $outputDim], got ${weight.value.shape}"
-  )
-  require(
-    bias.value.shape == Seq(outputDim),
-    s"bias must have shape [$outputDim], got ${bias.value.shape}"
   )
 
   outputMode match {
@@ -62,14 +57,14 @@ final class NeuralFactor(
 
   override def variables: Seq[Variable] = Seq(outputVariable)
 
-  override def parameters: Seq[ParameterTensor] = Seq(weight, bias)
+  override def parameters: Seq[ParameterTensor] = Seq(weight)
 
   override def forward(inputs: Seq[Tensor]): Tensor = {
     require(inputs.length == inputVariables.length,
       s"NeuralFactor expected ${inputVariables.length} inputs, got ${inputs.length}")
 
     val flatInput = flattenInputs(inputs)
-    val logits = Backend.add(Backend.matmul(flatInput, weight.value), bias.value)
+    val logits = Backend.matmul(flatInput, weight.value)
 
     outputMode match {
       case NeuralOutputMode.TensorOutput(shape) => Backend.reshape(logits, shape)
