@@ -5,7 +5,7 @@ import crf.model.*
 import crf.tensor.*
 import crf.variable.*
 
-import java.io.{FileInputStream, FileOutputStream, ObjectInputStream, ObjectOutputStream}
+import java.io.{FileInputStream, FileOutputStream, ObjectInputStream, ObjectOutputStream, ObjectStreamClass}
 import java.util.zip.{GZIPInputStream, GZIPOutputStream}
 
 trait ModelSerializer {
@@ -17,14 +17,37 @@ object BinaryModelSerializer extends ModelSerializer {
   private val formatVersion = 1
 
   override def save(model: FactorGraphModel, path: String): Unit = {
-    val payload = toPayload(model)
-    val stream = new ObjectOutputStream(new GZIPOutputStream(new FileOutputStream(path)))
-    try stream.writeObject(payload)
+    val stream = new FileOutputStream(path)
+    try stream.write(saveToBytes(model))
     finally stream.close()
   }
 
+  def saveToBytes(model: FactorGraphModel): Array[Byte] = {
+    val payload = toPayload(model)
+    val buffer = new java.io.ByteArrayOutputStream()
+    val stream = new ObjectOutputStream(new GZIPOutputStream(buffer))
+    try stream.writeObject(payload)
+    finally stream.close()
+    buffer.toByteArray
+  }
+
   override def load(path: String): FactorGraphModel = {
-    val stream = new ObjectInputStream(new GZIPInputStream(new FileInputStream(path)))
+    val stream = new FileInputStream(path)
+    try loadFromBytes(stream.readAllBytes())
+    finally stream.close()
+  }
+
+  def loadFromBytes(bytes: Array[Byte]): FactorGraphModel = {
+    val buffer = new java.io.ByteArrayInputStream(bytes)
+    val stream = new ObjectInputStream(new GZIPInputStream(buffer)) {
+      // Model payload classes may be loaded by an Ignite deployment unit.
+      override protected def resolveClass(desc: ObjectStreamClass): Class[?] = {
+        try Class.forName(desc.getName, false, BinaryModelSerializer.getClass.getClassLoader)
+        catch {
+          case _: ClassNotFoundException => super.resolveClass(desc)
+        }
+      }
+    }
     try {
       stream.readObject() match {
         case payload: SerializedModel if payload.version == formatVersion => fromPayload(payload)
@@ -88,6 +111,9 @@ object BinaryModelSerializer extends ModelSerializer {
       case v: LookupVar =>
         LookupVarPayload(v.id, v.lookupIndex, parameterIndex(v.source), domainPayload(v.domain))
 
+      case v: ObservedTensorVar =>
+        ObservedTensorVarPayload(v.id, tensorPayload(v.currentValue), domainPayload(v.domain))
+
       case other =>
         throw new IllegalArgumentException(
           s"Unsupported variable type for serialization: ${other.getClass.getName}"
@@ -110,6 +136,9 @@ object BinaryModelSerializer extends ModelSerializer {
 
       case LookupVarPayload(id, lookupIndex, parameterRef, domain) =>
         LookupVar(id, lookupIndex, parameters(parameterRef), restoreTensorDomain(domain))
+
+      case ObservedTensorVarPayload(id, value, domain) =>
+        ObservedTensorVar(id, restoreTensor(value), restoreTensorDomain(domain))
     }
 
   private def factorPayload(
@@ -148,10 +177,28 @@ object BinaryModelSerializer extends ModelSerializer {
       case f: EmbeddingPairwiseBPFactor =>
         EmbeddingPairwiseBPFactorPayload(f.v1.id, f.v2.id, f.embeddingVar.id, parameterIndex(f.projection))
 
+      case f: GeneralPairwiseBPFactor =>
+        GeneralPairwiseBPFactorPayload(f.v1.id, f.v2.id, parameterIndex(f.interaction))
+
+      case f: TriplewiseBPFactor =>
+        TriplewiseBPFactorPayload(f.v1.id, f.v2.id, f.v3.id, parameterIndex(f.interaction))
+
+      case f: NeuralFactor =>
+        NeuralFactorPayload(
+          f.inputVariables.map(_.id),
+          f.outputVariable.id,
+          parameterIndex(f.weight),
+          outputModePayload(f.outputMode)
+        )
+
+      case f: GloveFactor =>
+        GloveFactorPayload(f.word.id, f.context.id, f.wordBias.id, f.contextBias.id,
+          f.outputVariable.id, f.lossWeight)
+
       case f: LinearChainCRFFactor =>
         LinearChainCRFFactorPayload(
           f.variable.id,
-          TensorPayload(f.unaryPotentials.shape, Backend.toDoubleSeq(f.unaryPotentials)),
+          tensorPayload(f.unaryPotentials),
           parameterIndex(f.transition)
         )
 
@@ -194,13 +241,13 @@ object BinaryModelSerializer extends ModelSerializer {
         new PairwiseBPFactor(
           variables(v1).asInstanceOf[DiscreteVar],
           variables(v2).asInstanceOf[DiscreteVar],
-          Backend.tensorDouble(table.values, table.shape)
+          restoreTensor(table)
         )
 
       case UnaryBPFactorPayload(variableId, scores) =>
         new UnaryBPFactor(
           variables(variableId).asInstanceOf[DiscreteVar],
-          Backend.tensorDouble(scores.values, scores.shape)
+          restoreTensor(scores)
         )
 
       case UnaryEmbeddingBPFactorPayload(variableId, embeddingId, parameterRef) =>
@@ -218,12 +265,65 @@ object BinaryModelSerializer extends ModelSerializer {
           parameters(parameterRef)
         )
 
+      case GeneralPairwiseBPFactorPayload(v1, v2, parameterRef) =>
+        new GeneralPairwiseBPFactor(
+          variables(v1),
+          variables(v2),
+          parameters(parameterRef)
+        )
+
+      case TriplewiseBPFactorPayload(v1, v2, v3, parameterRef) =>
+        new TriplewiseBPFactor(
+          variables(v1),
+          variables(v2),
+          variables(v3),
+          parameters(parameterRef)
+        )
+
+      case NeuralFactorPayload(inputIds, outputId, parameterRef, mode) =>
+        new NeuralFactor(
+          inputIds.map(id => variables(id).asInstanceOf[TensorVar]),
+          variables(outputId),
+          parameters(parameterRef),
+          restoreOutputMode(mode)
+        )
+
+      case GloveFactorPayload(wordId, contextId, wordBiasId, contextBiasId, outputId, lossWeight) =>
+        new GloveFactor(
+          variables(wordId).asInstanceOf[LookupVar],
+          variables(contextId).asInstanceOf[LookupVar],
+          variables(wordBiasId).asInstanceOf[LookupVar],
+          variables(contextBiasId).asInstanceOf[LookupVar],
+          variables(outputId).asInstanceOf[TensorVar],
+          lossWeight
+        )
+
       case LinearChainCRFFactorPayload(variableId, unary, transitionRef) =>
         new LinearChainCRFFactor(
           variables(variableId).asInstanceOf[SequenceLabelVar],
-          Backend.tensorDouble(unary.values, unary.shape),
+          restoreTensor(unary),
           parameters(transitionRef)
         )
+    }
+
+  private def tensorPayload(tensor: Tensor): TensorPayload =
+    TensorPayload(tensor.shape, Backend.toDoubleSeq(tensor))
+
+  private def restoreTensor(payload: TensorPayload): Tensor =
+    Backend.tensorDouble(payload.values, payload.shape)
+
+  private def outputModePayload(mode: NeuralOutputMode): OutputModePayload =
+    mode match {
+      case NeuralOutputMode.TensorOutput(outputShape) =>
+        TensorOutputPayload(outputShape)
+      case NeuralOutputMode.DiscreteOutput(domainSize) =>
+        DiscreteOutputPayload(domainSize)
+    }
+
+  private def restoreOutputMode(payload: OutputModePayload): NeuralOutputMode =
+    payload match {
+      case TensorOutputPayload(outputShape) => NeuralOutputMode.TensorOutput(outputShape)
+      case DiscreteOutputPayload(domainSize) => NeuralOutputMode.DiscreteOutput(domainSize)
     }
 
   private def domainPayload(domain: Domain[?]): DomainPayload =
@@ -295,6 +395,11 @@ private sealed trait VariablePayload extends Serializable
 @SerialVersionUID(1L) private final case class SequenceLabelVarPayload(id: Long, batchSize: Int, length: Int, numLabels: Int) extends VariablePayload
 @SerialVersionUID(1L) private final case class LearnableTensorVarPayload(id: Long, parameterRef: Int, domain: DomainPayload) extends VariablePayload
 @SerialVersionUID(1L) private final case class LookupVarPayload(id: Long, lookupIndex: Int, parameterRef: Int, domain: DomainPayload) extends VariablePayload
+@SerialVersionUID(1L) private final case class ObservedTensorVarPayload(id: Long, value: TensorPayload, domain: DomainPayload) extends VariablePayload
+
+private sealed trait OutputModePayload extends Serializable
+@SerialVersionUID(1L) private final case class TensorOutputPayload(outputShape: Seq[Int]) extends OutputModePayload
+@SerialVersionUID(1L) private final case class DiscreteOutputPayload(domainSize: Int) extends OutputModePayload
 
 private sealed trait FactorPayload extends Serializable
 @SerialVersionUID(1L) private final case class DenseTableFactorPayload(variableIds: Seq[Long], parameterRef: Int) extends FactorPayload
@@ -314,4 +419,20 @@ private sealed trait FactorPayload extends Serializable
 @SerialVersionUID(1L) private final case class UnaryBPFactorPayload(variableId: Long, scores: TensorPayload) extends FactorPayload
 @SerialVersionUID(1L) private final case class UnaryEmbeddingBPFactorPayload(variableId: Long, embeddingId: Long, parameterRef: Int) extends FactorPayload
 @SerialVersionUID(1L) private final case class EmbeddingPairwiseBPFactorPayload(v1: Long, v2: Long, embeddingId: Long, parameterRef: Int) extends FactorPayload
+@SerialVersionUID(1L) private final case class GeneralPairwiseBPFactorPayload(v1: Long, v2: Long, parameterRef: Int) extends FactorPayload
+@SerialVersionUID(1L) private final case class TriplewiseBPFactorPayload(v1: Long, v2: Long, v3: Long, parameterRef: Int) extends FactorPayload
+@SerialVersionUID(1L) private final case class NeuralFactorPayload(
+                                                                      inputIds: Seq[Long],
+                                                                      outputId: Long,
+                                                                      parameterRef: Int,
+                                                                      outputMode: OutputModePayload
+                                                                    ) extends FactorPayload
 @SerialVersionUID(1L) private final case class LinearChainCRFFactorPayload(variableId: Long, unaryPotentials: TensorPayload, transitionRef: Int) extends FactorPayload
+@SerialVersionUID(1L) private final case class GloveFactorPayload(
+                                                                 wordId: Long,
+                                                                 contextId: Long,
+                                                                 wordBiasId: Long,
+                                                                 contextBiasId: Long,
+                                                                 outputId: Long,
+                                                                 lossWeight: Double
+                                                               ) extends FactorPayload

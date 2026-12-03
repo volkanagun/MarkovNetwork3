@@ -62,7 +62,7 @@ final case class SupervisedNeuralExample(
                                           tensorTargets: Map[TensorVar, Tensor] = Map.empty
                                         ) extends LBFGSExample {
   override def loss(inferenceFactory: () => InferenceEngine): Tensor = {
-    val losses = model.factors.collect { case factor: NeuralFactor => factor }.flatMap { factor =>
+    val losses = model.factors.collect { case factor: NeuralFactorLike => factor }.flatMap { factor =>
       factor.outputVariable match {
         case discreteVar: DiscreteVar =>
           discreteTargets.get(discreteVar).map { goldIndex =>
@@ -78,7 +78,7 @@ final case class SupervisedNeuralExample(
 
     if (losses.isEmpty) {
       throw new IllegalArgumentException(
-        "SupervisedNeuralExample did not match any NeuralFactor outputs with provided targets"
+        "SupervisedNeuralExample did not match any neural factor outputs with provided targets"
       )
     }
 
@@ -115,7 +115,7 @@ trait Trainer {
   def train(model: FactorGraphModel, data: Seq[Any]): Unit
 }
 
-private object TrainerSupport {
+private[crf] object TrainerSupport {
   def formatDurationMillis(durationNanos: Long): String = {
     val millis = durationNanos / 1000000L
     f"${millis / 1000.0}%.3fs"

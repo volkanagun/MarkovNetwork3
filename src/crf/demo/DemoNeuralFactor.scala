@@ -32,7 +32,7 @@ object DemoNeuralFactor {
     val vocabSize = 6
     val embeddingDim = 4
     val outputDim = 3
-    val trainSize = 64
+    val trainSize = 512
     val testSize = 24
 
     val tokenEmbeddings = Parameters.fromTensor(
@@ -82,8 +82,8 @@ object DemoNeuralFactor {
     val numLabels = 3
     val vocabSize = 8
     val embeddingDim = 5
-    val trainSize = 12
-    val testSize = 6
+    val trainSize = 512
+    val testSize = 64
 
     val tokenEmbeddings = Parameters.randn(Seq(vocabSize, embeddingDim), scale = 0.2)
     val neuralWeight = Parameters.randn(Seq(embeddingDim * 2, numLabels), scale = 0.2)

@@ -22,6 +22,8 @@
         <cudnn.version>12.9-9.10-1.5.12</cudnn.version>
         <nccl.version>12.9-9.10-1.5.12</nccl.version>
         <scala-parallel-collections.version>1.2.0</scala-parallel-collections.version>
+        <ignite3.version>3.1.0</ignite3.version>
+        <maven-shade-plugin.version>3.6.0</maven-shade-plugin.version>
         <javacpp.platform>linux-x86_64</javacpp.platform>
         <javacpp.gpu.platform>linux-x86_64-gpu</javacpp.gpu.platform>
     </properties>
@@ -118,6 +120,24 @@
             <artifactId>scala-parallel-collections_3</artifactId>
             <version>${scala-parallel-collections.version}</version>
         </dependency>
+
+        <dependency>
+            <groupId>org.apache.ignite</groupId>
+            <artifactId>ignite-api</artifactId>
+            <version>${ignite3.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.ignite</groupId>
+            <artifactId>ignite-runner</artifactId>
+            <version>${ignite3.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.ignite</groupId>
+            <artifactId>ignite-client</artifactId>
+            <version>${ignite3.version}</version>
+        </dependency>
     </dependencies>
 
     <build>
@@ -164,6 +184,41 @@
                 <configuration>
                     <release>${maven.compiler.release}</release>
                 </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>${maven-shade-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>ignite-deployment-unit</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <shadedArtifactAttached>true</shadedArtifactAttached>
+                            <shadedClassifierName>ignite-deployment</shadedClassifierName>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <artifactSet>
+                                <excludes>
+                                    <exclude>org.apache.ignite:*</exclude>
+                                </excludes>
+                            </artifactSet>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

@@ -222,11 +222,8 @@ object Backend extends TensorOps {
       case other               => other.toString.toLong
     }
 
-  override def toDoubleSeq(x: Tensor): Seq[Double] = {
-    val flat = unwrap(x).detach().cpu().double().flatten()
-    val length = flat.numel.toInt
-    (0 until length).map(i => flat.data_ptr_double(i))
-  }
+  override def toDoubleSeq(x: Tensor): Seq[Double] =
+    unwrap(x).detach().cpu().double().flatten().toSeq
 
   override def oneHot(index: Int, size: Int): Tensor =
     tensorDouble((0 until size).map(i => if i == index then 1.0 else 0.0), Seq(size))

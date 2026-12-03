@@ -103,10 +103,11 @@ final class ModelTemplate[E, O](
                                ) {
 
   private val nextInstanceId = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val sharedParameters = collectParameters(subtemplates)
 
   val sharedModel: FactorGraphModel = {
     val model = new FactorGraphModel
-    collectParameters(subtemplates).foreach(model.addParameter)
+    sharedParameters.foreach(model.addParameter)
     model
   }
 
@@ -115,6 +116,7 @@ final class ModelTemplate[E, O](
 
   def instantiateWithId(example: E, instanceId: Long): ModelInstance[O] = {
     val model = new FactorGraphModel
+    sharedParameters.foreach(model.addParameter)
     val builder = new InstanceBuilder(example, model, instanceId)
     val outputs = build(builder)
     subtemplates.foreach(template => builder.addFactors(template.factors(outputs)))
@@ -152,6 +154,16 @@ final class ModelTemplate[E, O](
                                targetFn: (E, O) => SupervisedNeuralExample
                              ): SupervisedNeuralExample = {
     val instance = instantiate(example)
+    targetFn(example, instance.outputs).copy(model = instance.model)
+  }
+
+  def supervisedNeuralExampleWithId(
+                                      example: E,
+                                      instanceId: Long
+                                    )(
+                                      targetFn: (E, O) => SupervisedNeuralExample
+                                    ): SupervisedNeuralExample = {
+    val instance = instantiateWithId(example, instanceId)
     targetFn(example, instance.outputs).copy(model = instance.model)
   }
 
