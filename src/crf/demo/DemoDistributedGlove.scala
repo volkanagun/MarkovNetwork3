@@ -1,128 +1,74 @@
 package crf.demo
 
 import crf.distributed.*
-import crf.factor.GloveFactor
-import crf.model.*
 import crf.tensor.Backend
-import crf.train.SupervisedNeuralExample
-import crf.variable.*
+import nlp.embeddings.Embedding
 
-import java.util.Locale
-import scala.collection.mutable
-import scala.util.Random
+import java.nio.file.{Files, Path}
 
 /**
- * Run with no arguments for the sample corpus, or pass each sentence as a quoted argument.
- * Set GLOVE_IGNITE_ADDRESSES to comma-separated host:port endpoints for cluster execution.
- * The cluster must have this build deployed as markovnetwork3-distributed:1.0.0.
+ * Run with no arguments for resources/sentences/sentences-tr.txt, or pass a UTF-8 corpus path.
+ * Use one sentence per line.
+ * Uses local Ignite executors at 192.168.0.105:10800 and the peer at 192.168.0.203:10800.
+ * Override GLOVE_IGNITE_ADDRESSES with comma-separated host:port endpoints, or set it empty for local execution.
+ * Set CRF_TENSOR_DEVICE to auto, cpu, or cuda on each node and the driver.
+ * The cluster must have markovnetwork3-distributed:1.0.10, or set GLOVE_IGNITE_DEPLOYMENT_VERSION.
  */
 object DemoDistributedGlove {
   private val embeddingDim = 8
-  private val windowSize = 2
+  private val windowSize = 5
   private val xMax = 10.0
   private val alpha = 0.75
-  private val maxIterations = 40
-  private val tokenPattern = """[\p{L}\p{N}][\p{L}\p{M}\p{N}]*""".r
-  private val sampleSentences = Vector(
-    "cats chase mice at night",
-    "dogs chase mice at night",
-    "cats are playful pets",
-    "dogs are loyal pets",
-    "cats and dogs live with people",
-    "apples grow on trees",
-    "pears grow on trees",
-    "apples are sweet fruit",
-    "pears are juicy fruit",
-    "apples and pears ripen in autumn"
+  private val maxIterations = 1
+  private val sentencesPerBatch = 6
+  private val countingGroupSize = 128
+  private val sentenceBatchesPerUpdate = 8
+  private val sentenceLimit = 5000
+  private val trainerParallelism = 24
+  private val defaultCorpus = Path.of("resources", "sentences", "sentences-tr.txt")
+  private val defaultIgniteAddresses = Vector(
+    "192.168.0.105:10800", "192.168.0.203:10800"
   )
 
-  private final case class Cooccurrence(word: Int, context: Int, count: Double)
-
   def main(args: Array[String]): Unit = {
-    val sentences = if (args.isEmpty) sampleSentences else args.toVector
-    val tokens = sentences.map(sentence => tokenPattern.findAllIn(sentence.toLowerCase(Locale.ROOT)).toVector)
-    val vocabulary = tokens.flatten.distinct.sorted
-    val wordIds = vocabulary.zipWithIndex.toMap
-    val examples = cooccurrences(tokens.map(_.map(wordIds)))
-    require(examples.nonEmpty, "Provide at least one sentence with two or more tokens")
+    require(args.length <= 1, "Usage: DemoDistributedGlove [corpus-file]")
+    val corpus = args.headOption.map(Path.of(_)).getOrElse(defaultCorpus)
 
-    val random = new Random(13L)
-    val wordVectors = embeddingTable(vocabulary.size, random)
-    val contextVectors = embeddingTable(vocabulary.size, random)
-    val biasShape = Seq(vocabulary.size, 1)
-    val wordBias = LookupTensorStateTemplate.fromTensor[GloveFactor](Backend.zeros(biasShape), Seq(1))
-    val contextBias = LookupTensorStateTemplate.fromTensor[GloveFactor](Backend.zeros(biasShape), Seq(1))
-
-    val template = new ModelTemplate[Cooccurrence, GloveFactor]()({ builder =>
-      val example = builder.example
-      val factor = new GloveFactor(
-        builder.lookup(example.word, wordVectors),
-        builder.lookup(example.context, contextVectors),
-        builder.lookup(example.word, wordBias),
-        builder.lookup(example.context, contextBias),
-        builder.observedTensor(Backend.zeros(Seq(1)), TensorDomain(Seq(1))),
-        math.pow(math.min(example.count / xMax, 1.0), alpha)
-      )
-      builder.addFactor(factor)
-    }).withSubtemplates(wordVectors, contextVectors, wordBias, contextBias)
-
-    val addresses = sys.env.getOrElse("GLOVE_IGNITE_ADDRESSES", "").split(",").toVector.map(_.trim).filter(_.nonEmpty)
+    val addresses = sys.env.get("GLOVE_IGNITE_ADDRESSES")
+      .map(_.split(",").toVector.map(_.trim).filter(_.nonEmpty))
+      .getOrElse(defaultIgniteAddresses)
+    val deploymentVersion = sys.env.getOrElse("GLOVE_IGNITE_DEPLOYMENT_VERSION", "1.0.10")
     val settings = DistributedExecutionSettings(
-      cluster = IgniteClusterSettings.client(addresses, clientName = "crf-demo-distributed-glove"),
+      cluster = IgniteClusterSettings.client(
+        addresses,
+        clientName = "crf-demo-distributed-glove",
+        deploymentVersion = deploymentVersion
+      ),
       forceIgnite = addresses.nonEmpty,
       allowLocalFallback = addresses.isEmpty
     )
-    val distributedTemplate = new DistributedModelTemplate(template, settings)
-    val trainer = new DistributedLBFGSTrainer(DistributedLBFGSTrainerSettings(
-      distributed = settings,
-      maxIterations = maxIterations,
-      batchSize = 16
-    ))
-
     try {
-      val workload = distributedTemplate.prepareSupervisedNeuralWorkload(examples, expectedRuns = maxIterations) {
-        (example, factor) =>
-          SupervisedNeuralExample(
-            model = template.sharedModel,
-            tensorTargets = Map(factor.outputVariable -> Backend.tensorDouble(Seq(math.log(example.count)), Seq(1)))
-          )
-      }
-      try {
-        println(s"${sentences.size} sentences, ${vocabulary.size} words, ${examples.size} nonzero co-occurrences")
-        println(s"Execution mode: ${workload.executionMode}")
-        val report = trainer.trainPrepared(template.sharedModel, workload)
-        println(f"GloVe weighted loss: ${report.losses.head}%.6g -> ${report.losses.last}%.6g")
+      val counting = Embedding.CountingSettings(window = windowSize, sentencesPerBatch = sentencesPerBatch,
+        groupSize = countingGroupSize,
+        limit = sentenceLimit)
+      val builder: Embedding.Builder =
+        if (addresses.nonEmpty) Embedding.DistributedBuilder(embeddingDim, settings, counting = counting)
+        else Embedding.SequentialBuilder(embeddingDim, counting = counting)
+      val embedding = builder.build(corpus.toString)
+      EmbeddingGloveTrainer.train(embedding, corpus.toString, counting, settings,
+        EmbeddingGloveTrainer.Settings(maxIterations, xMax, alpha, trainerParallelism,  sentenceBatchesPerUpdate))
 
-        val vectors = Backend.add(wordVectors.source.value, contextVectors.source.value)
-        val embeddings = Backend.toDoubleSeq(vectors).grouped(embeddingDim).toVector
-        println("Sample embeddings (word + context)")
-        vocabulary.zip(embeddings).take(5).foreach { case (word, vector) =>
-          println(s"$word: ${vector.map(value => f"$value%.4f").mkString("[", ", ", "]")}")
-        }
-      } finally workload.close()
+      val outputDirectory = Path.of("resources", "embeddings")
+      Files.createDirectories(outputDirectory)
+      val output = Path.of(builder.embeddingFile)
+      embedding.save(output.toString)
+      embedding.saveText(output.toString.stripSuffix(".embedding") + ".txt")
+      println(s"Saved embeddings and frequencies to ${output.toAbsolutePath}")
+      embedding.words.take(5).foreach { word =>
+        val vector = Backend.toDoubleSeq(embedding.lookup(word)).map(value => f"$value%.4f").mkString("[", ", ", "]")
+        println(s"$word: $vector")
+      }
     } finally IgniteDistributedRuntime.shutdown(settings.cluster)
   }
 
-  private def embeddingTable(vocabSize: Int, random: Random): LookupTensorStateTemplate[GloveFactor] = {
-    val values = Vector.fill(vocabSize * embeddingDim)((random.nextDouble() - 0.5) / math.sqrt(embeddingDim))
-    val tensor = Backend.tensorDouble(values, Seq(vocabSize, embeddingDim))
-    LookupTensorStateTemplate.fromTensor[GloveFactor](tensor, Seq(embeddingDim))
-  }
-
-  private def cooccurrences(sentences: Seq[Vector[Int]]): Vector[Cooccurrence] = {
-    val counts = mutable.Map.empty[(Int, Int), Double]
-    sentences.foreach { sentence =>
-      for {
-        i <- sentence.indices
-        j <- (i + 1) until math.min(i + windowSize + 1, sentence.size)
-      } {
-        val forward = (sentence(i), sentence(j))
-        val backward = forward.swap
-        val weight = 1.0 / (j - i)
-        counts.update(forward, counts.getOrElse(forward, 0.0) + weight)
-        counts.update(backward, counts.getOrElse(backward, 0.0) + weight)
-      }
-    }
-    counts.toVector.sortBy(_._1).map { case ((word, context), count) => Cooccurrence(word, context, count) }
-  }
 }

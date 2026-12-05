@@ -44,10 +44,16 @@ object Parameters {
 }
 
 object Backend extends TensorOps {
-  private val cudaEnabled: Boolean =
-    torch.cuda.isAvailable
+  private val cudaAvailable = torch.cuda.isAvailable
   private val device: Device =
-    /*if cudaEnabled then Device.CUDA else */Device.CPU
+    sys.env.getOrElse("CRF_TENSOR_DEVICE", "auto").trim.toLowerCase(java.util.Locale.ROOT) match {
+      case "cpu" => Device.CPU
+      case "auto" => if (cudaAvailable) Device.CUDA else Device.CPU
+      case "cuda" =>
+        require(cudaAvailable, "CRF_TENSOR_DEVICE=cuda requires a CUDA-capable PyTorch runtime and NVIDIA driver")
+        Device.CUDA
+      case value => throw new IllegalArgumentException(s"Unknown CRF_TENSOR_DEVICE '$value'. Use auto, cpu, or cuda.")
+    }
   private val torchPackageModule = Class.forName("torch.package$").getField("MODULE$").get(null)
   private val einsumMethod =
     torchPackageModule.getClass.getMethod("einsum", classOf[String], classOf[scala.collection.immutable.Seq[?]])
@@ -229,5 +235,5 @@ object Backend extends TensorOps {
     tensorDouble((0 until size).map(i => if i == index then 1.0 else 0.0), Seq(size))
 
   override def deviceName: String =
-    if cudaEnabled then "cuda" else "cpu"
+    if device == Device.CUDA then "cuda" else "cpu"
 }

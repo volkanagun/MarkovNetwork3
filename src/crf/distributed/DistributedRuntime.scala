@@ -298,12 +298,22 @@ final class PreparedWorkload[V <: Serializable] private[distributed] (
                                                                        val localItems: Vector[V],
                                                                        val resourceName: Option[String],
                                                                        val workloadId: Option[String],
-                                                                       val keys: Vector[Long]
+                                                                       val keys: Vector[Long],
+                                                                       private val ownsRows: Boolean = true
                                                                      ) extends AutoCloseable with Serializable {
+
+  private[crf] def selectItems(indices: Vector[Int]): PreparedWorkload[V] =
+    new PreparedWorkload[V](
+      executionMode, summary.copy(itemCount = indices.size), decisionReason, settings,
+      if (executionMode == DistributedExecutionMode.Local) indices.map(localItems) else Vector.empty,
+      resourceName, workloadId,
+      if (executionMode == DistributedExecutionMode.Ignite) indices.map(keys) else Vector.empty,
+      ownsRows = false
+    )
 
   override def close(): Unit =
     if (
-      executionMode == DistributedExecutionMode.Ignite &&
+      ownsRows && executionMode == DistributedExecutionMode.Ignite &&
         settings.cluster.workloadTable.deleteRowsOnClose
     ) {
       for {
@@ -403,6 +413,31 @@ object IgniteDistributedRuntime {
 
   def shutdownAll(): Unit =
     IgniteSharedRuntime.shutdownAll()
+
+  private[distributed] def computeNodes(settings: IgniteClusterSettings): Vector[ClusterNode] =
+    IgniteSharedRuntime.getOrStart(settings).ignite.clusterNodes().asScala.toVector.sortBy(_.name())
+
+  private[distributed] def runInlineOnNodes[V <: Serializable, R <: Serializable](
+                                                                                 settings: IgniteClusterSettings,
+                                                                                 nodes: Vector[ClusterNode],
+                                                                                 items: Vector[V],
+                                                                                 function: DistributedContextFunction[V, R]
+                                                                               ): Vector[R] = {
+    val runtime = IgniteSharedRuntime.getOrStart(settings)
+    IgniteDeploymentSupport.ensureDeployed(settings)
+    val descriptor = IgniteComputeSupport.remoteFunctionJobDescriptor(settings, classOf[InlineFunctionJob])
+    val functionBytes = SerializationSupport.encode(function, "distributed function")
+    val requests = items.zipWithIndex.map { case (item, index) =>
+      val request = InlineFunctionRequest(SerializationSupport.encode(item, "inline workload item"), functionBytes)
+      runtime.ignite.compute().executeAsync(
+        JobTarget.node(nodes(index % nodes.size)),
+        descriptor,
+        SerializationSupport.encode(request, "inline function request")
+      )
+    }
+    CompletableFuture.allOf(requests*).join()
+    requests.map(result => SerializationSupport.decode[R](result.join()))
+  }
 
   def run[V <: Serializable, R <: Serializable](
                                                  workload: PreparedWorkload[V],
@@ -536,6 +571,22 @@ final case class RemoteFunctionRequest(
                                         functionBytes: Array[Byte]
                                       ) extends Serializable
 
+private final case class InlineFunctionRequest(itemBytes: Array[Byte], functionBytes: Array[Byte]) extends Serializable
+
+final class InlineFunctionJob extends ComputeJob[Array[Byte], Array[Byte]] {
+  override def inputMarshaller(): Marshaller[Array[Byte], Array[Byte]] = ByteArrayWireMarshaller
+  override def resultMarshaller(): Marshaller[Array[Byte], Array[Byte]] = ByteArrayWireMarshaller
+
+  override def executeAsync(context: JobExecutionContext, arg: Array[Byte]): CompletableFuture[Array[Byte]] =
+    CompletableFuture.completedFuture {
+      val request = SerializationSupport.decode[InlineFunctionRequest](arg)
+      val item = SerializationSupport.decode[Serializable](request.itemBytes)
+      val function = SerializationSupport.decode[DistributedContextFunction[Serializable, Serializable]](request.functionBytes)
+      RemoteFunctionJob.notifyExecution(context, item, function)
+      SerializationSupport.encode(function(context, item), "inline function result")
+    }
+}
+
 final class RemoteFunctionJob extends ComputeJob[Array[Byte], Array[Byte]] {
   override def inputMarshaller(): Marshaller[Array[Byte], Array[Byte]] =
     ByteArrayWireMarshaller
@@ -560,7 +611,7 @@ final class RemoteFunctionJob extends ComputeJob[Array[Byte], Array[Byte]] {
 
       val item = SerializationSupport.decode[Serializable](value.bytesValue(IgniteWorkloadStore.PayloadColumn))
       val function = SerializationSupport.decode[DistributedFunction[Serializable, Serializable]](request.functionBytes)
-      RemoteFunctionJob.notifyExecution(context, request, item, function)
+      RemoteFunctionJob.notifyExecution(context, item, function, Some(request.itemKey))
       val result = function match {
         case contextual: DistributedContextFunction[Serializable, Serializable] =>
           contextual.apply(context, item)
@@ -576,16 +627,16 @@ object RemoteFunctionJob {
 
   def notifyExecution(
                        context: JobExecutionContext,
-                       request: RemoteFunctionRequest,
                        item: Serializable,
-                       function: DistributedFunction[Serializable, Serializable]
+                       function: DistributedFunction[Serializable, Serializable],
+                       itemKey: Option[Long] = None
                      ): Unit = {
     val nodeName = Option(context.ignite().name()).getOrElse("unknown-node")
     val itemDescription = item match {
       case batch: SerializedLBFGSBatchRef =>
-        s"batch workload=${batch.workloadId} examples=${batch.itemKeys.size}"
+        s"batch workload=${batch.workloadId} examples=${batch.itemKeys.size} backend=${crf.tensor.Backend.deviceName}"
       case other =>
-        s"item=${other.getClass.getName} key=${request.itemKey}"
+        s"item=${other.getClass.getName}" + itemKey.fold("")(key => s" key=$key")
     }
     val functionName = function.getClass.getName
     val message =
@@ -961,16 +1012,36 @@ private[distributed] object IgniteWorkloadStore {
     val view = table.keyValueView()
     val batch = new java.util.LinkedHashMap[Tuple, Tuple]()
 
+    def writeBatch(): Unit = {
+      var attempt = 0
+      var written = false
+      while (!written) {
+        try {
+          // Repeating these upserts is safe: workload keys and payloads are unchanged.
+          view.putAll(null, batch)
+          written = true
+        } catch {
+          case error: org.apache.ignite.tx.TransactionException
+            if attempt < 4 && (error.isInstanceOf[org.apache.ignite.tx.MismatchingTransactionOutcomeException] ||
+              Option(error.getMessage).exists(_.contains("Primary replica has expired"))) =>
+            attempt += 1
+            scala.Console.err.println(s"[Ignite upload] Transaction commit failed; retry $attempt/4 " +
+              s"for ${batch.size()} workload records: ${error.getMessage}")
+            Thread.sleep(500L * (1L << (attempt - 1)))
+        }
+      }
+    }
+
     entries.foreach { case (key, payload) =>
       batch.put(keyTuple(workloadId, key), valueTuple(payload))
       if (batch.size() >= math.max(1, batchSize)) {
-        view.putAll(null, batch)
+        writeBatch()
         batch.clear()
       }
     }
 
     if (!batch.isEmpty) {
-      view.putAll(null, batch)
+      writeBatch()
     }
   }
 
@@ -1023,9 +1094,12 @@ private[distributed] object IgniteWorkloadStore {
 }
 
 private object IgniteComputeSupport {
-  def remoteFunctionJobDescriptor(settings: IgniteClusterSettings): JobDescriptor[Array[Byte], Array[Byte]] = {
+  def remoteFunctionJobDescriptor(
+                                  settings: IgniteClusterSettings,
+                                  jobClass: Class[? <: ComputeJob[Array[Byte], Array[Byte]]] = classOf[RemoteFunctionJob]
+                                ): JobDescriptor[Array[Byte], Array[Byte]] = {
     val builder = JobDescriptor
-      .builder[Array[Byte], Array[Byte]](classOf[RemoteFunctionJob])
+      .builder[Array[Byte], Array[Byte]](jobClass)
       .options(JobExecutionOptions.DEFAULT)
       .argumentMarshaller(ByteArrayWireMarshaller)
       .resultMarshaller(ByteArrayWireMarshaller)

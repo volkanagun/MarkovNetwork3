@@ -189,6 +189,9 @@ trait NeuralFactorLike extends TensorFactor {
   def forward(inputs: Seq[Tensor]): Tensor
   def prediction(state: Map[Variable, Tensor] = Map.empty): Tensor
   def supervisedLoss(target: Tensor): Tensor
+
+  /** Optional optimized loss for a homogeneous batch of factors. */
+  def batchedSupervisedLoss(factors: Seq[NeuralFactorLike], target: Tensor): Option[Tensor] = None
 }
 
 trait LoopyBPFactor extends TensorFactor {

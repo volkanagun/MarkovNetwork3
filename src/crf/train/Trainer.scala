@@ -62,7 +62,17 @@ final case class SupervisedNeuralExample(
                                           tensorTargets: Map[TensorVar, Tensor] = Map.empty
                                         ) extends LBFGSExample {
   override def loss(inferenceFactory: () => InferenceEngine): Tensor = {
-    val losses = model.factors.collect { case factor: NeuralFactorLike => factor }.flatMap { factor =>
+    val factors = model.factors.collect { case factor: NeuralFactorLike => factor }
+    factors.headOption.flatMap { first =>
+      first.outputVariable match {
+        case output: TensorVar => tensorTargets.get(output).flatMap(first.batchedSupervisedLoss(factors, _))
+        case _ => None
+      }
+    }.getOrElse(meanFactorLoss(factors))
+  }
+
+  private def meanFactorLoss(factors: Seq[NeuralFactorLike]): Tensor = {
+    val losses = factors.flatMap { factor =>
       factor.outputVariable match {
         case discreteVar: DiscreteVar =>
           discreteTargets.get(discreteVar).map { goldIndex =>
