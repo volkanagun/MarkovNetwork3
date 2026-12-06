@@ -414,10 +414,10 @@ object IgniteDistributedRuntime {
   def shutdownAll(): Unit =
     IgniteSharedRuntime.shutdownAll()
 
-  private[distributed] def computeNodes(settings: IgniteClusterSettings): Vector[ClusterNode] =
+  def computeNodes(settings: IgniteClusterSettings): Vector[ClusterNode] =
     IgniteSharedRuntime.getOrStart(settings).ignite.clusterNodes().asScala.toVector.sortBy(_.name())
 
-  private[distributed] def runInlineOnNodes[V <: Serializable, R <: Serializable](
+  def runInlineOnNodes[V <: Serializable, R <: Serializable](
                                                                                  settings: IgniteClusterSettings,
                                                                                  nodes: Vector[ClusterNode],
                                                                                  items: Vector[V],
@@ -1058,16 +1058,36 @@ private[distributed] object IgniteWorkloadStore {
     val view = table.keyValueView()
     val batch = new java.util.ArrayList[Tuple](math.max(1, batchSize))
 
+    def removeBatch(): Unit = {
+      var attempt = 0
+      var removed = false
+      while (!removed) {
+        try {
+          // Removing these workload-specific keys again is safe if an earlier commit succeeded.
+          view.removeAll(null, batch)
+          removed = true
+        } catch {
+          case error: org.apache.ignite.tx.TransactionException
+            if attempt < 4 && (error.isInstanceOf[org.apache.ignite.tx.MismatchingTransactionOutcomeException] ||
+              Option(error.getMessage).exists(message =>
+                message.contains("Primary replica has expired") || message.contains("IGN-PLACEMENTDRIVER-1"))) =>
+            attempt += 1
+            scala.Console.err.println(s"[Ignite cleanup] retry $attempt/4 for ${batch.size()} records: ${error.getMessage}")
+            Thread.sleep(500L * (1L << (attempt - 1)))
+        }
+      }
+    }
+
     keys.foreach { key =>
       batch.add(keyTuple(workloadId, key))
       if (batch.size() >= math.max(1, batchSize)) {
-        view.removeAll(null, batch)
+        removeBatch()
         batch.clear()
       }
     }
 
     if (!batch.isEmpty) {
-      view.removeAll(null, batch)
+      removeBatch()
     }
   }
 

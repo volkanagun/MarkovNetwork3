@@ -231,6 +231,19 @@ final class DistributedLBFGSTrainer(
       require(computeNodes.nonEmpty, "GloVe training requires at least one Ignite compute node")
       val keys = workload.keys
       val shardCount = math.min(keys.size, computeNodes.size * settings.evaluationParallelism)
+      if (workload.localItems.nonEmpty) {
+        val shards = Vector.tabulate(shardCount) { index =>
+          val from = (index.toLong * keys.size / shardCount).toInt
+          val until = ((index.toLong + 1) * keys.size / shardCount).toInt
+          workload.localItems.slice(from, until)
+        }
+        val operation = EvaluateGloveRecords(ParameterSnapshot.fromParameters(parameters), gloveRows)
+        val results = IgniteDistributedRuntime.runInlineOnNodes(workload.settings.cluster, computeNodes, shards, operation)
+        results.groupBy(_.workerBackend).foreach { case (backend, evaluations) =>
+          logProgress("compute", s"worker=$backend shards=${evaluations.size} transport=inline")
+        }
+        return (weightedAverageLoss(results), weightedAverageGradients(results).toTensor)
+      }
       val table = workload.resourceName.get
       val id = workload.workloadId.get
       val shards = Vector.tabulate(shardCount) { index =>
@@ -392,7 +405,8 @@ final class DistributedLBFGSTrainer(
             summary = workload.summary.copy(itemCount = subsetKeys.size),
             decisionReason = workload.decisionReason,
             settings = workload.settings,
-            localItems = Vector.empty,
+            localItems = if (workload.localItems.nonEmpty)
+              subsetKeys.map(key => workload.localItems(workload.keys.indexOf(key))).toVector else Vector.empty,
             resourceName = workload.resourceName,
             workloadId = workload.workloadId,
             keys = subsetKeys.toVector
@@ -552,7 +566,8 @@ sealed trait SerializedBatchLossEvaluation extends Serializable {
 final case class SerializedBatchGradientEvaluation(
                                                     count: Int,
                                                     loss: Double,
-                                                    gradient: TensorSnapshot
+                                                    gradient: TensorSnapshot,
+                                                    workerBackend: String = ""
                                                   ) extends SerializedBatchLossEvaluation
 
 final case class SerializedBatchLossOnlyEvaluation(
@@ -564,6 +579,21 @@ private final case class EvaluateGloveShard(snapshot: ParameterSnapshot, rows: V
   extends DistributedContextFunction[SerializedLBFGSBatchRef, SerializedBatchGradientEvaluation] {
   override def apply(context: org.apache.ignite.compute.JobExecutionContext, batch: SerializedLBFGSBatchRef): SerializedBatchGradientEvaluation =
     SerializedLBFGSExample.evaluateGloveShard(context, batch, snapshot, rows)
+}
+
+/** Batch records travel with the compute request, without transactional table reads. */
+private final case class EvaluateGloveRecords(snapshot: ParameterSnapshot, rows: Vector[Int])
+  extends DistributedContextFunction[Vector[SerializedLBFGSExample], SerializedBatchGradientEvaluation] {
+  override def apply(context: org.apache.ignite.compute.JobExecutionContext,
+                     records: Vector[SerializedLBFGSExample]): SerializedBatchGradientEvaluation = {
+    val parameters = snapshot.parameters.map(value => new StorchParameterTensor(value.toTensor))
+    val loss = SerializedLBFGSExample.gloveLoss(records, parameters, rows)
+    Backend.backward(loss)
+    println(s"[GloVe compute] node=${context.ignite().name()} records=${records.size} backend=${Backend.deviceName}")
+    SerializedBatchGradientEvaluation(records.size, Backend.itemDouble(loss),
+      TensorSnapshot.fromTensor(TrainerSupport.flattenGradients(parameters)),
+      s"${context.ignite().name()}:${Backend.deviceName}")
+  }
 }
 
 private final case class EvaluateWithGradientOperation(
@@ -612,7 +642,8 @@ object SerializedLBFGSExample {
   }
 
   private var cachedWorkload: Option[CachedWorkload] = None
-  private var cachedGloveLoss: Option[(SerializedLBFGSBatchRef, Vector[Int], SoftReference[GloveFactor.IndexedLoss])] = None
+  private val cachedGloveLoss = new ConcurrentHashMap[
+    (SerializedLBFGSBatchRef, Vector[Int]), SoftReference[GloveFactor.IndexedLoss]]()
 
   private[distributed] def gloveLoss(
                                       examples: Vector[SerializedLBFGSExample],
@@ -637,15 +668,13 @@ object SerializedLBFGSExample {
                                                rows: Vector[Int]
                                              ): SerializedBatchGradientEvaluation = {
     val parameters = snapshot.parameters.map(value => new StorchParameterTensor(value.toTensor))
-    val indexedLoss = synchronized {
-      val cached = cachedGloveLoss.collect {
-        case (cachedBatch, cachedRows, loss) if cachedBatch == batch && cachedRows == rows => loss
-      }.flatMap(loss => Option(loss.get()))
-      cached.getOrElse {
-        val loss = compileGloveLoss(fetchExamples(context, batch), rows)
-        cachedGloveLoss = Some((batch, rows, new SoftReference(loss)))
-        loss
-      }
+    val cacheKey = (batch, rows)
+    val indexedLoss = Option(cachedGloveLoss.get(cacheKey)).flatMap(ref => Option(ref.get())).getOrElse {
+      // Fetch and compile independently: other shards must not wait on network I/O under a shared lock.
+      val compiled = compileGloveLoss(fetchExamples(context, batch), rows)
+      if (cachedGloveLoss.size() >= 128) cachedGloveLoss.clear()
+      cachedGloveLoss.put(cacheKey, new SoftReference(compiled))
+      compiled
     }
     val loss = indexedLoss(parameters)
     Backend.backward(loss)
