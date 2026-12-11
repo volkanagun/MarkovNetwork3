@@ -46,7 +46,8 @@ object Parameters {
 object Backend extends TensorOps {
   private val cudaAvailable = torch.cuda.isAvailable
   private val device: Device =
-    sys.env.getOrElse("CRF_TENSOR_DEVICE", "auto").trim.toLowerCase(java.util.Locale.ROOT) match {
+    sys.env.getOrElse("CRF_TENSOR_DEVICE", sys.props.getOrElse("crf.tensor.device", "auto"))
+      .trim.toLowerCase(java.util.Locale.ROOT) match {
       case "cpu" => Device.CPU
       case "auto" => if (cudaAvailable) Device.CUDA else Device.CPU
       case "cuda" =>
@@ -88,8 +89,20 @@ object Backend extends TensorOps {
   override def tensorLong(values: Seq[Int], shape: Seq[Int]): Tensor =
     wrap(torch.tensor(values).to(device).long().reshape(shape*))
 
+  /** Copy contiguous table rows directly on the tensor device, without Java heap materialization. */
+  def copyRows(target: Tensor, targetStart: Int, source: Tensor, sourceStart: Int, count: Int): Unit = {
+    if (count > 0)
+      unwrap(target).slice(0, targetStart, targetStart + count, 1)
+        .copy_(unwrap(source).slice(0, sourceStart, sourceStart + count, 1), false)
+  }
+
   override def add(a: Tensor, b: Tensor): Tensor =
     wrap(unwrap(a).add(unwrap(b)))
+
+  /** Accumulate a detached value without retaining an autograd graph or replacing target storage. */
+  private[crf] def accumulateDetached(target: Tensor, value: Tensor): Unit = {
+    unwrap(target).native.add_(unwrap(value).native.detach())
+  }
 
   override def sub(a: Tensor, b: Tensor): Tensor =
     wrap(unwrap(a).sub(unwrap(b)))

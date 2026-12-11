@@ -1,6 +1,5 @@
 package crf.distributed
 
-import crf.factor.GloveFactor
 import crf.inference.{InferenceEngine, LoopyBP, MeanField}
 import crf.io.BinaryModelSerializer
 import crf.model.FactorGraphModel
@@ -50,9 +49,9 @@ final case class DistributedLBFGSTrainerSettings(
                                                   batchSeed: Long = 0L,
                                                   logger: TrainingLogger = TrainingLogger.Console,
                                                   evaluationParallelism: Int = 1
-                                                ) extends Serializable
+                                                ) extends LBFGSSettings
 
-final class DistributedLBFGSTrainer(
+class DistributedLBFGSTrainer(
                                       val settings: DistributedLBFGSTrainerSettings = DistributedLBFGSTrainerSettings()
                                     ) extends Trainer {
 
@@ -92,8 +91,8 @@ final class DistributedLBFGSTrainer(
 
     if (prepared.executionMode == DistributedExecutionMode.Local) {
       prepared.close()
-      val localTrainer = new LBFGSTrainer(
-        inferenceFactory = () => settings.inference.createEngine(),
+      val localSettings = LBFGSTrainerSettings(
+        inferenceFactory = settings.inference.createEngine,
         maxIterations = settings.maxIterations,
         memorySize = settings.memorySize,
         initialStepSize = settings.initialStepSize,
@@ -102,6 +101,7 @@ final class DistributedLBFGSTrainer(
         batchSeed = settings.batchSeed,
         logger = settings.logger
       )
+      val localTrainer = new LBFGSTrainer(localSettings)
       val report = localTrainer.trainExamples(model, data)
       lastReport = Some(report)
       report
@@ -113,8 +113,7 @@ final class DistributedLBFGSTrainer(
 
   def trainPrepared(
                      model: FactorGraphModel,
-                     workload: PreparedWorkload[SerializedLBFGSExample],
-                     gloveRows: Vector[Int] = Vector.empty
+                     workload: PreparedWorkload[SerializedLBFGSExample]
                    ): TrainingReport = {
     require(workload.summary.itemCount > 0, "DistributedLBFGSTrainer requires at least one prepared example")
     require(settings.batchSize > 0, s"DistributedLBFGSTrainer requires batchSize > 0, got ${settings.batchSize}")
@@ -133,7 +132,7 @@ final class DistributedLBFGSTrainer(
     val shardBatchSize = math.min(settings.batchSize, effectiveBatchSize)
     val computeNodes =
       if (workload.executionMode == DistributedExecutionMode.Ignite &&
-        (gloveRows.nonEmpty || settings.evaluationParallelism > 1))
+        settings.evaluationParallelism > 1)
         IgniteDistributedRuntime.computeNodes(workload.settings.cluster)
       else Vector.empty[ClusterNode]
 
@@ -149,7 +148,7 @@ final class DistributedLBFGSTrainer(
 
     var currentBatch = selectBatch(workload, effectiveBatchSize)
     var x = TrainerSupport.flattenParameters(parameters)
-    var (loss, grad) = evaluate(currentBatch, parameters, computeNodes, gloveRows, backward = true)
+    var (loss, grad) = evaluate(currentBatch, parameters, computeNodes, backward = true)
     losses += loss
 
     logProgress(
@@ -167,14 +166,16 @@ final class DistributedLBFGSTrainer(
         if (TrainerSupport.dot(grad, candidateDirection) < 0.0) candidateDirection
         else Backend.neg(grad)
 
-      val lineSearch = backtrackingLineSearch(parameters, x, loss, grad, direction, computeNodes.nonEmpty) { backward =>
-        evaluate(currentBatch, parameters, computeNodes, gloveRows, backward)
+      // CUDA GloVe evaluations are expensive: reuse an accepted probe's gradient.
+      val reuseGradient = computeNodes.nonEmpty
+      val lineSearch = backtrackingLineSearch(parameters, x, loss, grad, direction, reuseGradient) { backward =>
+        evaluate(currentBatch, parameters, computeNodes, backward)
       }
       val xNew = Backend.add(x, Backend.mulScalar(direction, lineSearch.stepSize))
       TrainerSupport.assignParameters(parameters, xNew)
 
       val (lossNew, gradNew) =
-        lineSearch.evaluation.getOrElse(evaluate(currentBatch, parameters, computeNodes, gloveRows, backward = true))
+        lineSearch.evaluation.getOrElse(evaluate(currentBatch, parameters, computeNodes, backward = true))
       losses += lossNew
 
       val s = Backend.sub(xNew, x)
@@ -214,48 +215,12 @@ final class DistributedLBFGSTrainer(
     report
   }
 
-  private def evaluate(
+  protected def evaluate(
                         workload: PreparedWorkload[SerializedLBFGSExample],
                         parameters: Seq[StorchParameterTensor],
                         computeNodes: Vector[ClusterNode],
-                        gloveRows: Vector[Int],
                         backward: Boolean
                       ): (Double, Tensor) = {
-    if (gloveRows.nonEmpty) {
-      if (workload.executionMode == DistributedExecutionMode.Local) {
-        parameters.foreach(_.zeroGrad())
-        val loss = SerializedLBFGSExample.gloveLoss(workload.localItems, parameters, gloveRows)
-        if (backward) Backend.backward(loss)
-        return (Backend.itemDouble(loss), TrainerSupport.flattenGradients(parameters))
-      }
-      require(computeNodes.nonEmpty, "GloVe training requires at least one Ignite compute node")
-      val keys = workload.keys
-      val shardCount = math.min(keys.size, computeNodes.size * settings.evaluationParallelism)
-      if (workload.localItems.nonEmpty) {
-        val shards = Vector.tabulate(shardCount) { index =>
-          val from = (index.toLong * keys.size / shardCount).toInt
-          val until = ((index.toLong + 1) * keys.size / shardCount).toInt
-          workload.localItems.slice(from, until)
-        }
-        val operation = EvaluateGloveRecords(ParameterSnapshot.fromParameters(parameters), gloveRows)
-        val results = IgniteDistributedRuntime.runInlineOnNodes(workload.settings.cluster, computeNodes, shards, operation)
-        results.groupBy(_.workerBackend).foreach { case (backend, evaluations) =>
-          logProgress("compute", s"worker=$backend shards=${evaluations.size} transport=inline")
-        }
-        return (weightedAverageLoss(results), weightedAverageGradients(results).toTensor)
-      }
-      val table = workload.resourceName.get
-      val id = workload.workloadId.get
-      val shards = Vector.tabulate(shardCount) { index =>
-        val from = (index.toLong * keys.size / shardCount).toInt
-        val until = ((index.toLong + 1) * keys.size / shardCount).toInt
-        SerializedLBFGSBatchRef(table, id, keys.slice(from, until))
-      }
-      val operation = EvaluateGloveShard(ParameterSnapshot.fromParameters(parameters), gloveRows)
-      val results = IgniteDistributedRuntime.runInlineOnNodes(workload.settings.cluster, computeNodes, shards, operation)
-      return (weightedAverageLoss(results), weightedAverageGradients(results).toTensor)
-    }
-
     val snapshot = ParameterSnapshot.fromParameters(parameters)
     val shardSize = math.max(1, math.min(settings.batchSize, batchSizeOf(workload)))
 
@@ -542,9 +507,6 @@ final case class SerializedNeuralTargetsExample(
                                                  tensorTargets: Map[Long, TensorSnapshot]
                                                ) extends SerializedModelExample
 
-private[crf] final case class SerializedGloveExample(cooccurrence: GloveFactor.IndexedCooccurrence)
-  extends SerializedLBFGSExample
-
 final case class SerializedLossEvaluation(loss: Double) extends Serializable
 
 final case class SerializedGradientEvaluation(
@@ -574,27 +536,6 @@ final case class SerializedBatchLossOnlyEvaluation(
                                                     count: Int,
                                                     loss: Double
                                                   ) extends SerializedBatchLossEvaluation
-
-private final case class EvaluateGloveShard(snapshot: ParameterSnapshot, rows: Vector[Int])
-  extends DistributedContextFunction[SerializedLBFGSBatchRef, SerializedBatchGradientEvaluation] {
-  override def apply(context: org.apache.ignite.compute.JobExecutionContext, batch: SerializedLBFGSBatchRef): SerializedBatchGradientEvaluation =
-    SerializedLBFGSExample.evaluateGloveShard(context, batch, snapshot, rows)
-}
-
-/** Batch records travel with the compute request, without transactional table reads. */
-private final case class EvaluateGloveRecords(snapshot: ParameterSnapshot, rows: Vector[Int])
-  extends DistributedContextFunction[Vector[SerializedLBFGSExample], SerializedBatchGradientEvaluation] {
-  override def apply(context: org.apache.ignite.compute.JobExecutionContext,
-                     records: Vector[SerializedLBFGSExample]): SerializedBatchGradientEvaluation = {
-    val parameters = snapshot.parameters.map(value => new StorchParameterTensor(value.toTensor))
-    val loss = SerializedLBFGSExample.gloveLoss(records, parameters, rows)
-    Backend.backward(loss)
-    println(s"[GloVe compute] node=${context.ignite().name()} records=${records.size} backend=${Backend.deviceName}")
-    SerializedBatchGradientEvaluation(records.size, Backend.itemDouble(loss),
-      TensorSnapshot.fromTensor(TrainerSupport.flattenGradients(parameters)),
-      s"${context.ignite().name()}:${Backend.deviceName}")
-  }
-}
 
 private final case class EvaluateWithGradientOperation(
                                                         snapshot: ParameterSnapshot,
@@ -642,47 +583,6 @@ object SerializedLBFGSExample {
   }
 
   private var cachedWorkload: Option[CachedWorkload] = None
-  private val cachedGloveLoss = new ConcurrentHashMap[
-    (SerializedLBFGSBatchRef, Vector[Int]), SoftReference[GloveFactor.IndexedLoss]]()
-
-  private[distributed] def gloveLoss(
-                                      examples: Vector[SerializedLBFGSExample],
-                                      parameters: Seq[StorchParameterTensor],
-                                      rows: Vector[Int]
-                                    ): Tensor =
-    compileGloveLoss(examples, rows)(parameters)
-
-  private def compileGloveLoss(
-                                examples: Vector[SerializedLBFGSExample],
-                                rows: Vector[Int]
-                              ): GloveFactor.IndexedLoss =
-    GloveFactor.compileIndexedLoss(examples.map {
-      case SerializedGloveExample(cooccurrence) => cooccurrence
-      case other => throw new IllegalArgumentException(s"Expected a GloVe example, got ${other.getClass.getName}")
-    }, rows)
-
-  private[distributed] def evaluateGloveShard(
-                                               context: org.apache.ignite.compute.JobExecutionContext,
-                                               batch: SerializedLBFGSBatchRef,
-                                               snapshot: ParameterSnapshot,
-                                               rows: Vector[Int]
-                                             ): SerializedBatchGradientEvaluation = {
-    val parameters = snapshot.parameters.map(value => new StorchParameterTensor(value.toTensor))
-    val cacheKey = (batch, rows)
-    val indexedLoss = Option(cachedGloveLoss.get(cacheKey)).flatMap(ref => Option(ref.get())).getOrElse {
-      // Fetch and compile independently: other shards must not wait on network I/O under a shared lock.
-      val compiled = compileGloveLoss(fetchExamples(context, batch), rows)
-      if (cachedGloveLoss.size() >= 128) cachedGloveLoss.clear()
-      cachedGloveLoss.put(cacheKey, new SoftReference(compiled))
-      compiled
-    }
-    val loss = indexedLoss(parameters)
-    Backend.backward(loss)
-    SerializedBatchGradientEvaluation(
-      batch.itemKeys.size, Backend.itemDouble(loss), TensorSnapshot.fromTensor(TrainerSupport.flattenGradients(parameters))
-    )
-  }
-
   private[distributed] def evaluateInParallel[A, B](items: Vector[A], parallelism: Int)(evaluate: A => B): Vector[B] = {
     val threads = math.min(items.size, math.min(parallelism, Runtime.getRuntime.availableProcessors()))
     if (threads <= 1) items.map(evaluate)

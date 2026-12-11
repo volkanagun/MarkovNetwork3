@@ -382,9 +382,9 @@ abstract class BaseLBFGSTrainer[E <: LBFGSExample](
     logger.log(s"[${getClass.getSimpleName}] $phase $details")
 }
 
-final class LBFGSTrainer(
+class LBFGSTrainer(
                           inferenceFactory: () => InferenceEngine =
-                            () => new MeanField(maxIterations = 20, damping = 0.4),
+                            DefaultLBFGSInference.createEngine,
                           maxIterations: Int = 50,
                           memorySize: Int = 10,
                           initialStepSize: Double = 1.0,
@@ -402,6 +402,12 @@ final class LBFGSTrainer(
   batchSeed,
   logger
 ) {
+
+  def this(settings: LBFGSTrainerSettings) = this(
+    settings.inferenceFactory, settings.maxIterations, settings.memorySize,
+    settings.initialStepSize, settings.tolerance, settings.batchSize,
+    settings.batchSeed, settings.logger
+  )
 
   override protected def castExamples(data: Seq[Any]): Seq[LBFGSExample] =
     data.map {

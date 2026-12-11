@@ -1,6 +1,7 @@
 package nlp.embeddings
 
 import crf.distributed.*
+import nlp.util.Progress
 import crf.tensor.{Backend, StorchGpuTensor, StorchParameterTensor, Tensor}
 import java.io.*
 import java.nio.file.{Files, Path, StandardCopyOption}
@@ -10,14 +11,14 @@ import scala.collection.parallel.CollectionConverters.*
 import scala.io.Source
 import scala.util.{Random, Using}
 
-final class Embedding private (
+final class Embedding private[embeddings] (
     val dimension: Int,
     val subwordSettings: Embedding.SubwordSettings,
-    private var wordNames: Vector[String],
-    private var subwordNames: Vector[String],
-    private var tensors: Vector[Tensor],
-    private val counts: mutable.Map[(String, String), Double],
-    private val occurrences: mutable.Map[String, Double]
+    private[embeddings] var wordNames: Vector[String],
+    private[embeddings] var subwordNames: Vector[String],
+    private[embeddings] var tensors: Vector[Tensor],
+    private[embeddings] val counts: mutable.Map[(String, String), Double],
+    private[embeddings] val occurrences: mutable.Map[String, Double]
 ) {
   import Embedding.*
 
@@ -60,58 +61,85 @@ final class Embedding private (
     val index = Backend.tensorLong(rows, Seq(rows.size))
     tensors.map(t => new StorchParameterTensor(Backend.indexSelect(t, 0, index)))
   }
+
+  /** Shares the resident table storage; optimizer updates are immediately visible to lookup/save.
+    * Create after vocabulary growth, and keep these parameters for the whole training pass.
+    */
+  def residentParameters: Vector[StorchParameterTensor] =
+    tensors.map(table => new StorchParameterTensor(table))
   def update(rows: Vector[Int], parameters: Vector[StorchParameterTensor]): Unit = {
     require(parameters.size == 4 && rows.distinct.size == rows.size, "Expected four tables and distinct rows")
     parameters.zip(tensors).foreach { case (p, t) => require(p.value.shape == Seq(rows.size, t.shape(1)), "Table shape mismatch") }
-    val updated = tensors.zip(parameters).map { case (table, parameter) =>
-      val width = table.shape(1)
-      val values = Backend.toDoubleSeq(table).toArray
-      val trained = Backend.toDoubleSeq(parameter.value)
-      rows.zipWithIndex.foreach { case (row, i) =>
-        require(row >= 0 && row < table.shape.head, "Invalid embedding row")
-        (0 until width).foreach(d => values(row * width + d) = trained(i * width + d))
+    rows.foreach(row => require(row >= 0 && row < wordNames.size + subwordNames.size, "Invalid embedding row"))
+    tensors.zip(parameters).foreach { case (table, parameter) =>
+      var start = 0
+      while (start < rows.size) {
+        var end = start + 1
+        while (end < rows.size && rows(end) == rows(end - 1) + 1) end += 1
+        Backend.copyRows(table, rows(start), parameter.value, start, end - start)
+        start = end
       }
-      Backend.tensorDouble(values.toIndexedSeq, table.shape)
     }
-    tensors = updated
   }
 
   /** Counts are additive and directed. Supply both directions for a symmetric corpus. */
-  def updateFrequencies(pairs: Map[(String, String), Double], words: Map[String, Double] = Map.empty,
-                        progress: String => Unit = _ => ()): Unit = {
-    //require((pairs.valuesIterator ++ words.valuesIterator).forall(v => v.isFinite && v >= 0), "Counts must be finite and nonnegative")
-    val names = (pairs.keysIterator.flatMap(p => Iterator(normalize(p._1), normalize(p._2))) ++ words.keysIterator.map(normalize)).toSet
+  def updateFrequencies(pairs: scala.collection.Map[(String, String), Double], words: scala.collection.Map[String, Double] = Map.empty,
+                        progress: Progress = Progress.Silent): Unit = {
+    pairs.foreach { case (pair @ (a, b), n) =>
+      val left = normalize(a)
+      val right = normalize(b)
+      val key = if (left == a && right == b) pair else (left, right)
+      counts.update(key, counts.getOrElse(key, 0.0) + n)
+    }
+    words.foreach { case (word, n) =>
+      val key = normalize(word)
+      occurrences.update(key, occurrences.getOrElse(key, 0.0) + n)
+    }
+    refreshVocabulary(progress)
+  }
+
+  /** Counts are already owned by this embedding; do not duplicate them while growing its dictionary. */
+  private[embeddings] def refreshVocabulary(progress: Progress): Unit = {
+    val names = (counts.keysIterator.flatMap(p => Iterator(normalize(p._1), normalize(p._2))) ++ occurrences.keysIterator.map(normalize)).toSet
 
     val nextWords = (wordNames ++ names.diff(wordNames.toSet).toVector.sorted)
-    progress("[Embedding update] [====                ] 20% dictionary")
+    progress.message("[Embedding update] [====                ] 20% dictionary")
     val addedWords = nextWords.drop(wordNames.size)
     val addedSubwords = addedWords.par.flatMap(extractSubwords).toSet.seq.toSet
     val nextSubwords = subwordNames ++ addedSubwords.diff(subwordNames.toSet).toVector.sorted
-    progress("[Embedding update] [========            ] 40% subwords")
+    progress.message("[Embedding update] [========            ] 40% subwords")
     if (nextWords != wordNames || nextSubwords != subwordNames) {
-      val oldKeys = wordNames.map("w:" + _) ++ subwordNames.map("s:" + _)
-      val newKeys = nextWords.map("w:" + _) ++ nextSubwords.map("s:" + _)
-      val oldIndices = oldKeys.zipWithIndex.toMap
+      val size = nextWords.size + nextSubwords.size
       tensors = tensors.zipWithIndex.map { case (table, index) =>
         val width = table.shape(1)
-        val old = Backend.toDoubleSeq(table).toArray
-        val values = new Array[Double](newKeys.size * width)
-        // Each CPU worker writes a disjoint row; tensor creation stays on the caller thread.
-        newKeys.indices.par.foreach { row =>
-          oldIndices.get(newKeys(row)) match {
-            case Some(previous) => System.arraycopy(old, previous * width, values, row * width, width)
-            case None if index < 2 =>
-              val random = new Random(13L + index.toLong * newKeys.size + row)
-              var d = 0
-              while (d < width) {
-                values(row * width + d) = (random.nextDouble() - .5) / math.sqrt(dimension)
-                d += 1
+        val result = Backend.zeros(Seq(size, width))
+        Backend.copyRows(result, 0, table, 0, wordNames.size)
+        Backend.copyRows(result, nextWords.size, table, wordNames.size, subwordNames.size)
+        if (index < 2) {
+          val chunkRows = math.max(1, 65536 / width)
+          val ranges = Seq((wordNames.size, nextWords.size),
+            (nextWords.size + subwordNames.size, size))
+          ranges.foreach { case (from, until) =>
+            var start = from
+            while (start < until) {
+              val end = math.min(until.toLong, start.toLong + chunkRows).toInt
+              val values = new Array[Double]((end - start) * width)
+              (start until end).par.foreach { row =>
+                val random = new Random(13L + index.toLong * size + row)
+                var d = 0
+                while (d < width) {
+                  values((row - start) * width + d) = (random.nextDouble() - .5) / math.sqrt(dimension)
+                  d += 1
+                }
               }
-            case _ => () // Bias rows are already zero.
+              val chunk = Backend.tensorDouble(values.toIndexedSeq, Seq(end - start, width))
+              Backend.copyRows(result, start, chunk, 0, end - start)
+              progress.message(s"[Embedding update] table ${index + 1}/4 new rows ${end - from}/${until - from}")
+              start = end
+            }
           }
         }
-        val result = Backend.tensorDouble(values.toIndexedSeq, Seq(newKeys.size, width))
-        progress(s"[Embedding update] [============        ] table ${index + 1}/4 resized")
+        progress.message(s"[Embedding update] [============        ] table ${index + 1}/4 resized")
         result
       }
       wordNames = nextWords
@@ -119,16 +147,7 @@ final class Embedding private (
       ids = wordNames.zipWithIndex.toMap
       subwordIds = subwordNames.zipWithIndex.map { case (s, i) => s -> (wordNames.size + i) }.toMap
     }
-    progress("[Embedding update] [================    ] 80% merging frequencies")
-    pairs.foreach { case ((a, b), n) =>
-      val key = (normalize(a), normalize(b))
-      counts.update(key, counts.getOrElse(key, 0.0) + n)
-    }
-    words.foreach { case (word, n) =>
-      val key = normalize(word)
-      occurrences.update(key, occurrences.getOrElse(key, 0.0) + n)
-    }
-    progress("[Embedding update] [====================] 100% complete")
+    progress.message("[Embedding update] [====================] 100% complete")
   }
 
   def merge(other: Embedding): Embedding = {
@@ -179,36 +198,16 @@ final class Embedding private (
     } finally Files.deleteIfExists(temporary)
   }
 
-  def save(embeddingFile: String, progress: String => Unit = _ => ()): Unit = {
-    val path = Path.of(embeddingFile).toAbsolutePath
-    Files.createDirectories(path.getParent)
-    val temporary = Files.createTempFile(path.getParent, ".embedding-", ".tmp")
-    try {
-      progress("[Embedding save] [                    ] 0% preparing tables")
-      val tables = tensors.zipWithIndex.map { case (t, index) =>
-        val values = Backend.toDoubleSeq(t).toArray
-        progress(s"[Embedding save] [${"=" * ((index + 1) * 4)}${" " * (20 - (index + 1) * 4)}] ${(index + 1) * 20}% table ${index + 1}/4")
-        values
-      }
-      val left = new Array[Int](counts.size)
-      val right = new Array[Int](counts.size)
-      val pairCounts = new Array[Double](counts.size)
-      counts.iterator.zipWithIndex.foreach { case (((word, context), count), i) =>
-        left(i) = ids(word)
-        right(i) = ids(context)
-        pairCounts(i) = count
-      }
-      val payload = PackedSnapshot(2, dimension, subwordSettings, wordNames, subwordNames,
-        tables, left, right, pairCounts, wordNames.map(frequency).toArray)
-      progress("[Embedding save] [================    ] 80% writing file")
-      Using.resource(new ObjectOutputStream(new BufferedOutputStream(Files.newOutputStream(temporary), 1024 * 1024)))(_.writeObject(payload))
-      Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING)
-      progress(s"[Embedding save] [====================] 100% saved ${Files.size(path)} bytes")
-    } finally Files.deleteIfExists(temporary)
-  }
+  def save(embeddingFile: String, progress: Progress = Progress.Silent): Unit =
+    EmbeddingFile.saveUpdated(embeddingFile, this, progress)
+
 }
 
 object Embedding {
+  // Java-serialized format used before EMB3. Keep the original class name and shape for deserialization.
+  private[embeddings] final case class PackedSnapshot(version: Int, dimension: Int, settings: SubwordSettings,
+    words: Vector[String], subwords: Vector[String], tensors: Vector[Array[Double]],
+    left: Array[Int], right: Array[Int], counts: Array[Double], frequencies: Array[Double]) extends Serializable
   final case class SubwordSettings(prefixMin: Int = 5, prefixMax: Int = 8, ngramMin: Int = 3, ngramMax: Int = 5, enabled: Boolean = true) extends Serializable {
     require(prefixMin > 0 && prefixMax >= prefixMin && ngramMin > 0 && ngramMax >= ngramMin)
     def extract(word: String): Vector[String] = {
@@ -222,10 +221,6 @@ object Embedding {
       if (result.isEmpty) Vector("<" + word + ">") else result
     }
   }
-  private final case class Snapshot(version: Int, dimension: Int, settings: SubwordSettings, words: Vector[String],
-    subwords: Vector[String], tensors: Vector[(Vector[Int], Vector[Double])],
-    pairs: Map[(String, String), Double], frequencies: Map[String, Double]) extends Serializable
-
   def normalize(word: String): String = word.toLowerCase(Locale.ROOT)
   def empty(dimension: Int, settings: SubwordSettings = SubwordSettings()): Embedding = {
     require(dimension > 0)
@@ -233,53 +228,9 @@ object Embedding {
       Vector(Backend.zeros(Seq(0, dimension)), Backend.zeros(Seq(0, dimension)), Backend.zeros(Seq(0, 1)), Backend.zeros(Seq(0, 1))),
       mutable.Map.empty, mutable.Map.empty)
   }
-  private final case class PackedSnapshot(version: Int, dimension: Int, settings: SubwordSettings,
-    words: Vector[String], subwords: Vector[String], tensors: Vector[Array[Double]],
-    left: Array[Int], right: Array[Int], counts: Array[Double], frequencies: Array[Double]) extends Serializable
+  def load(embeddingFile: String, progress: Progress = Progress.Messages): Embedding =
+    EmbeddingFile.loadAll(embeddingFile, progress)
 
-  def load(embeddingFile: String, progress: String => Unit = println): Embedding = {
-    progress("[Embedding load] [                    ] 0% reading file")
-    val payload = Using.resource(new ObjectInputStream(
-      new BufferedInputStream(Files.newInputStream(Path.of(embeddingFile)), 1024 * 1024)))(_.readObject())
-    progress("[Embedding load] [========            ] 40% decoded file")
-    val (dimension, settings, words, subwords, arrays, pairs, frequencies) = payload match {
-      case saved: PackedSnapshot =>
-        require(saved.version == 2 && saved.dimension > 0 && saved.tensors.size == 4,
-          "Unsupported embedding file")
-        require(saved.left.length == saved.right.length && saved.left.length == saved.counts.length &&
-          saved.frequencies.length == saved.words.size, "Invalid embedding frequency arrays")
-        val counts = mutable.Map.empty[(String, String), Double]
-        saved.counts.indices.foreach { i =>
-          require(saved.left(i) >= 0 && saved.left(i) < saved.words.size &&
-            saved.right(i) >= 0 && saved.right(i) < saved.words.size, "Invalid co-occurrence word index")
-          counts.update((saved.words(saved.left(i)), saved.words(saved.right(i))), saved.counts(i))
-        }
-        (saved.dimension, saved.settings, saved.words, saved.subwords, saved.tensors, counts,
-          mutable.Map.from(saved.words.iterator.zip(saved.frequencies.iterator)))
-      case saved: Snapshot =>
-        require(saved.version == 1 && saved.dimension > 0 && saved.tensors.size == 4, "Unsupported embedding file")
-        val size = saved.words.size + saved.subwords.size
-        saved.tensors.zipWithIndex.foreach { case ((shape, values), i) =>
-          require(shape == Vector(size, if (i < 2) saved.dimension else 1) && shape.product == values.size,
-            "Invalid embedding table")
-        }
-        (saved.dimension, saved.settings, saved.words, saved.subwords, saved.tensors.map(_._2.toArray),
-          mutable.Map.from(saved.pairs), mutable.Map.from(saved.frequencies))
-      case _ => throw new IllegalArgumentException("Unsupported embedding file")
-    }
-    progress("[Embedding load] [============        ] 60% restored dictionaries and frequencies")
-    val size = words.size + subwords.size
-    val tables = arrays.zipWithIndex.map { case (values, i) =>
-      val shape = Seq(size, if (i < 2) dimension else 1)
-      require(shape.product.toLong == values.length.toLong, "Invalid embedding table")
-      val table = Backend.tensorDouble(values.toIndexedSeq, shape)
-      progress(s"[Embedding load] table ${i + 1}/4 restored")
-      table
-    }
-    val embedding = new Embedding(dimension, settings, words, subwords, tables, pairs, frequencies)
-    progress("[Embedding load] [====================] 100% complete")
-    embedding
-  }
   /** Text vectors initialize the word table. Context vectors and biases start at zero. */
   def loadText(embeddingFile: String): Embedding = {
     val names = Vector.newBuilder[String]
@@ -356,19 +307,20 @@ object Embedding {
     def useSubwords: Boolean
     def embeddingFile: String
     protected def countGroup(group: Vector[Vector[String]]): Vector[Counts]
-    def build(file: String, progress: String => Unit = println): Embedding = {
+    def build(file: String, progress: Progress = Progress.Messages): Embedding = {
       val embedding = if (Files.exists(Path.of(embeddingFile))) {
         val saved = load(embeddingFile, progress)
         require(saved.dimension == dimension, "Saved embedding dimension does not match builder")
         require(saved.subwordSettings == subwordSettings.copy(enabled = useSubwords),
           "Saved subword settings do not match builder")
-        progress(s"[Embedding] Loaded embeddings, dictionary and frequencies from $embeddingFile; counting additional sentences")
+        progress.message(s"[Embedding] Loaded embeddings, dictionary and frequencies from $embeddingFile; counting additional sentences")
         saved
       } else empty(dimension, subwordSettings.copy(enabled = useSubwords))
-      val allPairs = mutable.Map.empty[(String, String), Double]
-      val allWords = mutable.Map.empty[String, Double]
+      // Accumulate directly in the loaded model instead of keeping another corpus-sized map.
+      val allPairs = embedding.counts
+      val allWords = embedding.occurrences
       var sentences = 0L
-      progress("[Embedding counting] 0 sentences")
+      progress.start("counting", counting.limit)
       withBatches(file, counting) { batches =>
         batches.grouped(counting.groupSize).foreach { group =>
           countGroup(group.toVector).foreach { result =>
@@ -376,10 +328,11 @@ object Embedding {
             result.words.foreach((w, n) => allWords.update(w, allWords.getOrElse(w, 0.0) + n))
           }
           sentences += group.iterator.map(_.size.toLong).sum
-          progress(s"[Embedding counting] $sentences sentences, ${allWords.size} words, ${allPairs.size} co-occurrences")
+          progress.update(sentences)
         }
       }
-      embedding.updateFrequencies(allPairs.toMap, allWords.toMap, progress)
+      progress.finish()
+      embedding.refreshVocabulary(progress)
       embedding.save(embeddingFile, progress)
       embedding
     }

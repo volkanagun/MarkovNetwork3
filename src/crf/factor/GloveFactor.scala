@@ -1,6 +1,9 @@
 package crf.factor
 
 import crf.tensor.*
+import crf.model.FactorGraphModel
+import crf.inference.InferenceEngine
+import crf.train.LBFGSExample
 import crf.variable.*
 
 /** Weighted regression of log co-occurrence on a word/context dot product and two biases. */
@@ -55,6 +58,26 @@ object GloveFactor {
                                                    weight: Double
                                                  ) extends Serializable
 
+  /** Adapts compact co-occurrences to the ordinary L-BFGS loss interface.
+    * The supplied model owns the word, context, word-bias and context-bias tables,
+    * in that order. Rows map global co-occurrence indices into those tables.
+    */
+  private[crf] final class IndexedExample(
+    val model: FactorGraphModel,
+    examples: Vector[IndexedCooccurrence],
+    rows: Vector[Int],
+    cpuPool: java.util.concurrent.ForkJoinPool = null
+  ) extends LBFGSExample {
+    require(examples.nonEmpty, "GloVe requires at least one co-occurrence")
+    require(rows.nonEmpty, "GloVe requires active embedding rows")
+    require(model.parameters.size == 4, "GloVe requires four parameter tables")
+
+    private lazy val indexedLoss = compileIndexedLoss(examples, rows, cpuPool = cpuPool)
+
+    override def loss(inferenceFactory: () => InferenceEngine): Tensor =
+      indexedLoss(model.parameters)
+  }
+
   private[crf] final class IndexedLoss(
                                         wordIndices: Tensor,
                                         contextIndices: Tensor,
@@ -70,43 +93,74 @@ object GloveFactor {
 
   private[crf] def compileIndexedLoss(
                                        examples: Vector[IndexedCooccurrence],
-                                       globalRows: Vector[Int]
+                                       globalRows: Vector[Int],
+                                       directIndices: Boolean = false,
+                                       cpuPool: java.util.concurrent.ForkJoinPool = null
                                      ): IndexedLoss = {
-    val rows = globalRows.iterator.zipWithIndex.toMap
-    val words = Vector.newBuilder[Int]
-    val contexts = Vector.newBuilder[Int]
-    val targets = Vector.newBuilder[Double]
-    val weights = Vector.newBuilder[Double]
+    val rows = if (directIndices) Map.empty[Int, Int] else globalRows.iterator.zipWithIndex.toMap
+    val offsets = new Array[Int](examples.size + 1)
+    var size = 0L
+    for (index <- examples.indices) {
+      val example = examples(index)
+      size += 1L + (example.wordRows.size - 1).toLong * (example.contextRows.size - 1)
+      require(size <= Int.MaxValue, "GloVe expanded batch is too large")
+      offsets(index + 1) = size.toInt
+    }
+    val words = new Array[Int](size.toInt)
+    val contexts = new Array[Int](size.toInt)
+    val targets = new Array[Double](size.toInt)
+    val weights = new Array[Double](size.toInt)
 
-    examples.foreach { example =>
-      val word = example.wordRows.map(rows)
-      val context = example.contextRows.map(rows)
-      val hasSubwords = word.size > 1 && context.size > 1
-
-      words += word.head
-      contexts += context.head
-      targets += example.logCount
-      weights += example.weight * (if (hasSubwords) 0.5 else 1.0)
-
-      val subwordWeight =
-        if (hasSubwords) example.weight * 0.5 / (word.size - 1) / (context.size - 1) else 0.0
-      for {
-        wordRow <- word.iterator.drop(1)
-        contextRow <- context.iterator.drop(1)
-      } {
-        words += wordRow
-        contexts += contextRow
-        targets += example.logCount
-        weights += subwordWeight
+    // Workers share primitive arrays and fill disjoint ranges. No CUDA calls occur here.
+    class FillPairs(from: Int, until: Int) extends java.util.concurrent.RecursiveAction {
+      override def compute(): Unit = {
+        if (cpuPool != null && until - from > 1 && offsets(until) - offsets(from) > 65536) {
+          val middle = from + (until - from) / 2
+          val left = new FillPairs(from, middle)
+          val right = new FillPairs(middle, until)
+          java.util.concurrent.ForkJoinTask.invokeAll(left, right)
+        } else {
+          var index = from
+          while (index < until) {
+            val example = examples(index)
+            val word = if (directIndices) example.wordRows else example.wordRows.map(rows)
+            val context = if (directIndices) example.contextRows else example.contextRows.map(rows)
+            val hasSubwords = word.size > 1 && context.size > 1
+            var offset = offsets(index)
+            words(offset) = word.head
+            contexts(offset) = context.head
+            targets(offset) = example.logCount
+            weights(offset) = example.weight * (if (hasSubwords) 0.5 else 1.0)
+            offset += 1
+            val subwordWeight =
+              if (hasSubwords) example.weight * 0.5 / (word.size - 1) / (context.size - 1) else 0.0
+            var w = 1
+            while (w < word.size) {
+              var c = 1
+              while (c < context.size) {
+                words(offset) = word(w)
+                contexts(offset) = context(c)
+                targets(offset) = example.logCount
+                weights(offset) = subwordWeight
+                offset += 1
+                c += 1
+              }
+              w += 1
+            }
+            index += 1
+          }
+        }
       }
     }
-
-    val wordIndices = words.result()
-    val contextIndices = contexts.result()
-    val shape = Seq(wordIndices.size)
+    val fill = new FillPairs(0, examples.size)
+    if (cpuPool == null) fill.compute() else cpuPool.invoke(fill)
+    // Primitive storage avoids millions of boxed values during Cartesian expansion.
+    val shape = Seq(size.toInt)
     new IndexedLoss(
-      Backend.tensorLong(wordIndices, shape), Backend.tensorLong(contextIndices, shape),
-      Backend.tensorDouble(targets.result(), shape), Backend.tensorDouble(weights.result(), shape), examples.size
+      Backend.tensorLong(scala.collection.immutable.ArraySeq.unsafeWrapArray(words), shape),
+      Backend.tensorLong(scala.collection.immutable.ArraySeq.unsafeWrapArray(contexts), shape),
+      Backend.tensorDouble(scala.collection.immutable.ArraySeq.unsafeWrapArray(targets), shape),
+      Backend.tensorDouble(scala.collection.immutable.ArraySeq.unsafeWrapArray(weights), shape), examples.size
     )
   }
 
